@@ -280,7 +280,15 @@ int main(void) {
     check(s == qlen, "dns query sendto");
 
     uint8_t r[512];
-    check(wait_fd(u, POLLIN, 5000) > 0, "dns reply poll");
+    /* A failed poll must end the DNS leg here: recvfrom() below has
+       no timeout, so reaching it with no reply parks this task
+       forever (sock_deadline(0) = infinite) and the suite never
+       reaches exit 33 -- the CI boot job hung exactly this way
+       (run-560, run 48132676706) when slirp's DNS reply never came.
+       Same guard shape as the TCP leg below (wait_fd ... break). */
+    int pr = wait_fd(u, POLLIN, 5000);
+    check(pr > 0, "dns reply poll");
+    if (pr <= 0) { say("nettest: done\n"); return fails; }
     ssize_t rl = recvfrom(u, r, sizeof(r), 0, NULL, NULL);
     check(rl > 12, "dns reply recvfrom");
     if (rl <= 12) { say("nettest: done\n"); return fails; }

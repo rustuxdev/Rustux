@@ -6,6 +6,11 @@
 # guest writes onto host files, which would let anything running in the VM
 # overwrite esp/EFI/BOOT/BOOTX64.EFI in this directory.
 
+# Bound for a hung guest: without this a wedged suite (e.g. the
+# run-560 nettest recvfrom stall) hangs `make run` forever locally;
+# CI already wraps with `timeout 900`, this makes local runs match.
+RUN_TIMEOUT ?= 900
+
 ESP      := esp
 ESP_IMG  := esp.img
 OVMF     ?= /usr/share/ovmf/OVMF.fd
@@ -177,7 +182,7 @@ run: build $(VIRTIO_DISK) $(GPT_DISK) $(TEST_ISO)
 	HVC_SOCK="$$rdir/hvc.sock" HVC_LOG="$$rdir/hvc.log" python3 tools/hvcfeed.py & \
 	VKBD_SOCK="$$rdir/vkbd.sock" python3 tools/kbdfeed.py & \
 	BAL_SOCK="$$rdir/bal.sock" BAL_LOG="$$rdir/bal.log" python3 tools/balloonfeed.py & \
-	$(QEMU) \
+	timeout $(RUN_TIMEOUT) $(QEMU) \
 		-machine q35 \
 		-m 1G \
 		-smp 4 \

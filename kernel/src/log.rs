@@ -255,6 +255,36 @@ macro_rules! kprintln {
     }};
 }
 
+/// Write one timestamped line straight to the console, bypassing the
+/// printk ring -- for the end-of-run summary lines the CI gate greps
+/// for. The ring is lossy by design (4 KiB text, 64 descriptors) and
+/// drops records when the final exit burst fills it faster than the
+/// drain can run: run-559 exited 33 with a green suite, yet its
+/// `tasks:`/`stretch:`/`log:` lines never reached the serial log, so
+/// the boot job failed on the `(zero leak)` grep. A direct write has
+/// the same safety profile as drain()'s own writeln (main context,
+/// console fan-out to COM1 + framebuffer); it only skips the ring.
+pub fn emit_direct(con: &mut Console, args: core::fmt::Arguments) {
+    let ts = crate::apic::TICKS
+        .load(Ordering::Relaxed)
+        .saturating_mul(10_000_000);
+    let _ = writeln!(
+        con,
+        "[{:>4}.{:03}] {}",
+        ts / 1_000_000_000,
+        (ts / 1_000_000) % 1000,
+        args
+    );
+}
+
+/// Direct-write twin of `kprintln!` -- same call shape, no ring.
+#[macro_export]
+macro_rules! kdirect {
+    ($con:expr, $($t:tt)*) => {{
+        $crate::log::emit_direct(&mut $con, format_args!($($t)*));
+    }};
+}
+
 #[panic_handler]
 fn panic(info: &core::panic::PanicInfo) -> ! {
     // No ring, no locks: write straight to the live console when one was

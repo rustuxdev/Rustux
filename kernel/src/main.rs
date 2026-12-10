@@ -2221,11 +2221,14 @@ pub(crate) fn rustux_main(
     user::launch();
     user::reap_all();
     let after = kalloc::free_frames() + virtio::balloon_held();
-    kprintln!(con, "rustux: tasks: {} ran, frames {} -> {} after reap{} (slab {})", queued, before, after,
+    // End-of-run summary goes direct (kdirect!), not through the
+    // printk ring: the CI boot job greps these exact lines, and the
+    // ring can drop them in the final exit burst (run-559).
+    kdirect!(con, "rustux: tasks: {} ran, frames {} -> {} after reap{} (slab {})", queued, before, after,
         if after == before { " (zero leak)" } else { " (LEAK)" }, kalloc::slab_pages());
     if after != before {
         let o1 = user::leakprobe_objs();
-        kprintln!(con, "rustux: leakprobe: mmr={} bal={} shmfr {}->{} pipe {}->{} pf {}->{} vf {}->{} vb {}->{} tcp {}->{} aio {}->{} iop {}->{}",
+        kdirect!(con, "rustux: leakprobe: mmr={} bal={} shmfr {}->{} pipe {}->{} pf {}->{} vf {}->{} vb {}->{} tcp {}->{} aio {}->{} iop {}->{}",
             user::mm_refs_live(), virtio::balloon_held(),
             objs0.0, o1.0, objs0.1, o1.1, objs0.2, o1.2,
             objs0.3, o1.3, objs0.4, o1.4, objs0.5, o1.5,
@@ -2233,7 +2236,7 @@ pub(crate) fn rustux_main(
     }
     syscall::stretch_report();
     crate::log::drain(&mut con);
-    kprintln!(
+    kdirect!(
         con,
         "rustux: log: {} records through klib::prb ring, {} dropped",
         log::drained(),

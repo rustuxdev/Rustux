@@ -66,6 +66,9 @@ jobs:
     name: QEMU boot test (make run)
     runs-on: ubuntu-latest
     timeout-minutes: 30
+    permissions:
+      contents: read
+      actions: write
 
     steps:
     - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
@@ -100,6 +103,17 @@ jobs:
         grep -q "^boot test: PASS" boot.log
         grep -q "(zero leak)" boot.log
         ! grep -qE ": [1-9][0-9]* failures" boot.log
+
+    # The boot log is the only post-mortem for a hung or
+    # summary-less run (runs 48132676706, 48127237194): keep it
+    # one click away instead of an API log download.
+    - name: Upload boot log on failure
+      if: failure()
+      uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+      with:
+        name: boot-log
+        path: boot.log
+        retention-days: 7
 
   audit:
     name: Dependency audit
