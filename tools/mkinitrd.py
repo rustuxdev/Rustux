@@ -42,12 +42,22 @@ for path, arc in zip(sys.argv[1::2], sys.argv[2::2]):
         _, bits, path = path.split(":", 2)
         force_mode = int(bits, 8)
     data = load(path)
-    # Record the source's real perm bits — stat/access/exec on the
-    # archive member honor them. ELF payloads get the exec bit
-    # regardless (a quarantined .gz source may carry 0644).
-    mode = (os.stat(path).st_mode & 0o7777) & ~0o022
+    # Record git-faithful perm bits, not the host checkout's: git only
+    # stores 100644/100755, so a fresh clone yields 0644 for data
+    # files — but a restrictive checkout mode (0660) leaked through
+    # `& ~0o022` as 0640 and broke the statx fixture (motd.txt must
+    # read 0644; run-624). Base mode is 0644; keep the exec bit only
+    # when the host file carries one (mirrors git's 755) or the
+    # payload is ELF (a quarantined .gz source may carry 0644). An
+    # explicit mode:NNNN: override (e.g. accdac.txt 0600) still wins.
+    # Setuid/setgid/sticky bits are dropped: git cannot record them,
+    # so no fresh clone could ever reproduce them in the archive.
     if force_mode is not None:
         mode = force_mode
+    else:
+        mode = 0o644
+        if os.stat(path).st_mode & 0o111:
+            mode |= 0o111
     if data[:4] == b"\x7fELF":
         mode |= 0o111
     out += entry(arc, data, ino, 0o100000 | mode)

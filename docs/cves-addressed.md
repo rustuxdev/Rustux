@@ -5,7 +5,7 @@ that covers it and the verdict. GENERATED from
 `docs/cve-matrix.md` by `tools/cve-ledger.py` — do not edit
 by hand; append to the matrix and regenerate.
 
-**841 unique CVEs recorded.**
+**842 unique CVEs recorded.**
 
 ## klib ports
 
@@ -687,6 +687,8 @@ by hand; append to the matrix and regenerate.
 | CVE-2024-53142 | live-payload rung: cpio S_IFLNK following in resolve_links (link: records — every busybox… |  |
 | CVE-2024-53142 | run-376 | fixed in-tree — `pe.rs` checked header offsets + `opt_size >= 112` + `entry_rva < size` + `raw_len` page-span clamp; `elf.rs` upfront `PT_LOAD` (`filesz <= memsz`, checked extents… |
 | CVE-2024-53142 | run-401 | fixed in-tree — monotonic `REC_HEAD`/`REC_TAIL` indexed `% RING` under `irq_save` (user copy outside `irq_save`), `x86dec::verify_patch` gate in `patch_nops`, cyclic-dir `seen` +… |
+| CVE-2024-53142 | run-624 | N/A by construction — the diff only changes which permission bits the packager records in the cpio archive; no kernel code, no filename handling, no new mode surface (0644/0755/06… |
+| CVE-2024-53142 | run-624 | N/A by construction — the diff only changes which permission bits the packager records in the cpio archive; no kernel code, no filename handling, no new mode surface (0644/0755/06… |
 | CVE-2024-53151 | legacy BIOS boot rung: Multiboot2 front end — kernel also builds for x86_64-unknown-none… |  |
 | CVE-2024-56548 | loop-device rung: /dev/loop-control (misc 10:237, LOOP_CTL_GET_FREE 0x4C82 answers first… | window-bound class (off/lim saturating_sub+min — span<=backing); lifetime class (fixed in-run: OFD pin prevents VFile slot aliasing); recursion class (Dev backing EINVAL — no loop… |
 | CVE-2024-56610 | run-552 | fixed in-tree — kthr_preempt in IRQ_APTIMER suspends via isr_sp + KTHR_PREEMPTED, poll/preempt resume paths, eoi-before-switch + owned-EOI, irq_exit/enter depth pairing |
@@ -1416,6 +1418,7 @@ by hand; append to the matrix and regenerate.
 | CVE-2026-99336 | memfd rung (anon files + sealing): memfd_create NR 319 mints an O_RDWR Ram-backed VFile b… | kernel/src/user.rs (VFile fields + mint + fcntl arms + 3 write gates + link suffix), kernel/src/syscall.rs (NR 319), kernel/user/memfdtest.c, Makefile |
 | CVE-2026-99370 | xattr-family rung (188-199): XATTRS[48] global name->value table keyed by vfile slot — {n… | stale-attr inheritance class (xattr_purge on slot death — proven by unlink->recreate->ENODATA); metadata OOB classes (CVE-2018-12233 JFS ea_get, CVE-2023-54125 ntfs3, CVE-2026-996… |
 | CVE-2026-99370 | xattr-family rung (188-199): XATTRS[48] global name->value table keyed by vfile slot — {n… | stale-attr inheritance class (xattr_purge on slot death — proven by unlink->recreate->ENODATA); metadata OOB classes (CVE-2018-12233 JFS ea_get, CVE-2023-54125 ntfs3, CVE-2026-996… |
+| CVE-2026-99414 | run-624 | N/A by construction — the diff only changes which permission bits the packager records in the cpio archive; no kernel code, no filename handling, no new mode surface (0644/0755/06… |
 | CVE-2026-99463 | brk/mmap/munmap/mprotect: per-task VMA table + eager zeroed pages | VMA == ranges[] entry: gate, first-fit, and teardown share one truth, so a mapped page can never escape the syscall pointer gate; first-fit scans holes between entries (freed VA i… |
 | CVE-2026-99463 | physmap rung: supervisor mirror of all phys RAM at PML4 slot 256 (0xFFFF_8000_0000_0000)… | PRESENT\ |
 | CVE-2026-99473 | memfd rung (anon files + sealing): memfd_create NR 319 mints an O_RDWR Ram-backed VFile b… | kernel/src/user.rs (VFile fields + mint + fcntl arms + 3 write gates + link suffix), kernel/src/syscall.rs (NR 319), kernel/user/memfdtest.c, Makefile |
