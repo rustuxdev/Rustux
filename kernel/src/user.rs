@@ -6179,6 +6179,15 @@ pub fn fd_getsockopt(fd: u64, level: u64, optname: u64, optval: u64, optlen: u64
             }
             _ => return ENOPROTOOPT,
         },
+        // ---- IPPROTO_IPV6 — AF_INET6 sockets only ----
+        (IPPROTO_IPV6, IPV6_V6ONLY) if tab <= 1 => {
+            // IPV6_V6ONLY — a v4 socket answers ENOPROTOOPT.
+            if !sock_is_v6(tab, si) {
+                return ENOPROTOOPT;
+            }
+            vb[..4].copy_from_slice(&o.v6only.to_le_bytes());
+            4
+        }
         _ => return ENOPROTOOPT,
     };
     // Linux copies min(optlen, size) bytes and reports the copied
@@ -48006,6 +48015,9 @@ struct SockO {
     bindtoif: u32, // 62 SO_BINDTOIFINDEX
     buf_lock: i32, // 72 SO_BUF_LOCK
     prefer_busy: i32, // 69 SO_PREFER_BUSY_POLL
+    /// IPV6_V6ONLY(26) — 1 = v6-only, 0 = dual-stack (Linux
+    /// default 0); only consulted on AF_INET6 sockets.
+    v6only: u32,
 }
 
 impl Default for SockO {
@@ -48052,6 +48064,7 @@ impl Default for SockO {
             bindtoif: 0,
             buf_lock: 0,
             prefer_busy: 0,
+            v6only: 0,
         }
     }
 }
@@ -48112,6 +48125,12 @@ struct UdpSock {
     /// Slot generation — wait keys carry it so a free+reuse
     /// can't resolve a stale parked recv on the wrong sock.
     gen: u64,
+    /// AF_INET6 socket (dual-stack): v4-mapped addrs ride the
+    /// IPv4 transport underneath; `l6` is the bound local v6
+    /// addr (:: = unbound), `pg6` the as-connected peer.
+    v6: bool,
+    l6: [u8; 16],
+    pg6: Option<(u16, [u8; 16])>,
     /// getsockopt/setsockopt option blob.
     o: SockO,
 }
@@ -48138,6 +48157,104 @@ fn parse_sockaddr(pml4: u64, sa: u64) -> Option<(u16, [u8; 4])> {
     let port = u16::from_be(((v >> 16) & 0xffff) as u16);
     let ip = ((v >> 32) as u32).to_le_bytes();
     Some((port, ip))
+}
+
+/// ---- AF_INET6 dual-stack (v4-mapped) ----
+///
+/// Linux dual-stack semantics (RFC 4291 §2.5.5.2, ipv6(7)):
+/// an AF_INET6 socket with IPV6_V6ONLY=0 (the default) accepts
+/// IPv4-mapped addresses ::ffff:a.b.c.d, which ride the IPv4
+/// transport underneath. Pure-v6 addresses have no wire in this
+/// base (no TCPv6/UDPv6 demux yet — rungs 12/13 own the wire);
+/// only :: (any) and ::1 (loopback) map onto the v4 stack.
+/// IPV6_V6ONLY=1 refuses every mapped address with
+/// EADDRNOTAVAIL, like inet6_bind/inet6_connect.
+/// AF_INET6 (10), IPPROTO_IPV6 (41), IPV6_V6ONLY (26).
+const AF_INET6: u64 = 10;
+const IPPROTO_IPV6: u64 = 41;
+const IPV6_V6ONLY: u64 = 26;
+/// ::1 as a byte array.
+const IN6_LOOPBACK: [u8; 16] = [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1];
+
+/// sockaddr_in6: family@0, port(BE)@2, flowinfo@4, addr@8, scope@24.
+fn sockaddr_in6(port: u16, ip: [u8; 16]) -> [u8; 28] {
+    let mut s = [0u8; 28];
+    s[0..2].copy_from_slice(&10u16.to_ne_bytes());
+    s[2..4].copy_from_slice(&port.to_be_bytes());
+    s[8..24].copy_from_slice(&ip);
+    s
+}
+
+/// ::ffff:a.b.c.d -> Some(a.b.c.d); anything else -> None.
+fn v4mapped(a: &[u8; 16]) -> Option<[u8; 4]> {
+    if a[..10].iter().all(|&b| b == 0) && a[10] == 0xff && a[11] == 0xff {
+        Some([a[12], a[13], a[14], a[15]])
+    } else {
+        None
+    }
+}
+
+/// a.b.c.d -> ::ffff:a.b.c.d.
+fn v4mapped_of(ip: [u8; 4]) -> [u8; 16] {
+    let mut a = [0u8; 16];
+    a[10] = 0xff;
+    a[11] = 0xff;
+    a[12..16].copy_from_slice(&ip);
+    a
+}
+
+/// Parse a sockaddr_in6 at `sa`: (port, addr). None unless the
+/// 28 bytes read and sin6_family == AF_INET6.
+fn parse_sockaddr_in6(pml4: u64, sa: u64) -> Option<(u16, [u8; 16])> {
+    let mut b = [0u8; 28];
+    if !read_task_bytes(pml4, sa, &mut b) {
+        return None;
+    }
+    if u16::from_ne_bytes([b[0], b[1]]) != 10 {
+        return None;
+    }
+    let port = u16::from_be_bytes([b[2], b[3]]);
+    let mut ip = [0u8; 16];
+    ip.copy_from_slice(&b[8..24]);
+    Some((port, ip))
+}
+
+/// Bind-side v6 -> v4: :: -> INADDR_ANY, ::1 -> loopback,
+/// mapped -> the v4 addr; pure-v6 -> None (no v6 wire yet).
+fn v6_bind_addr(a: &[u8; 16]) -> Option<[u8; 4]> {
+    if *a == [0u8; 16] {
+        Some([0; 4])
+    } else if *a == IN6_LOOPBACK {
+        Some([127, 0, 0, 1])
+    } else {
+        v4mapped(a)
+    }
+}
+
+/// Peer-side v6 -> v4: ::1 -> loopback, mapped -> v4;
+/// :: and pure-v6 -> None.
+fn v6_peer_addr(a: &[u8; 16]) -> Option<[u8; 4]> {
+    if *a == IN6_LOOPBACK {
+        Some([127, 0, 0, 1])
+    } else {
+        v4mapped(a)
+    }
+}
+
+/// Is socket slot `i` in table `tab` (0=UDP, 1=TCP) an AF_INET6
+/// socket? Used by the IPV6_V6ONLY gates.
+fn sock_is_v6(tab: u8, i: usize) -> bool {
+    match tab {
+        0 => unsafe { &*core::ptr::addr_of!(UDPSOCKS) }
+            .get(i)
+            .and_then(|s| s.as_ref())
+            .is_some_and(|k| k.v6),
+        1 => unsafe { &*core::ptr::addr_of!(TCPSOCKS) }
+            .get(i)
+            .and_then(|s| s.as_ref())
+            .is_some_and(|k| k.v6),
+        _ => false,
+    }
 }
 
 /// Lowest unbound local port >= EPHEM_BASE.
@@ -48207,7 +48324,18 @@ pub fn udp_rx(src_ip: [u8; 4], sport: u16, dport: u16, p: &[u8], ins: u8) {
             let n = core::cmp::min(p.len(), t.wait_len as usize);
             write_task_bytes(t.pml4, t.wait_ptr, &p[..n]);
             if t.wait_ptr2 != 0 {
-                write_task_bytes(t.pml4, t.wait_ptr2, &sockaddr_in(sport, src_ip));
+                // v6 sockets get sockaddr_in6 with the mapped
+                // sender; v4 keeps sockaddr_in.
+                let v6 = socks[si].as_ref().is_some_and(|k| k.v6);
+                if v6 {
+                    write_task_bytes(
+                        t.pml4,
+                        t.wait_ptr2,
+                        &sockaddr_in6(sport, v4mapped_of(src_ip)),
+                    );
+                } else {
+                    write_task_bytes(t.pml4, t.wait_ptr2, &sockaddr_in(sport, src_ip));
+                }
             }
             t.ctx.rax = n as u64;
             t.wait_on = WaitOn::None;
@@ -48292,6 +48420,12 @@ fn udp_recv_or_block(
     const EINTR_: u64 = (-4i64) as u64;
     const EAGAIN_: u64 = (-11i64) as u64;
     let Some(t) = cur_mut() else { return EBADF };
+    // v6 sockets report the sender as sockaddr_in6 (28 bytes).
+    let v6 = unsafe { &*core::ptr::addr_of!(UDPSOCKS) }
+        .get(si)
+        .and_then(|s| s.as_ref())
+        .is_some_and(|k| k.v6);
+    let salen: u64 = if v6 { 28 } else { 16 };
     // A datagram already in the ring? Drain once before looking.
     // The demux already peer-filters for connect()ed sockets, so
     // anything queued always matches.
@@ -48308,7 +48442,7 @@ fn udp_recv_or_block(
         if n > 0 && !range_ok_w(buf, n as u64) {
             return EFAULT;
         }
-        if sa != 0 && !range_ok_w(sa, 16) {
+        if sa != 0 && !range_ok_w(sa, salen) {
             return EFAULT;
         }
         // SAFETY: both ranges validated writable under the current
@@ -48317,12 +48451,19 @@ fn udp_recv_or_block(
             core::ptr::copy_nonoverlapping(d.data.as_ptr(), buf as *mut u8, n);
         }
         if sa != 0 {
-            unsafe {
-                core::ptr::copy_nonoverlapping(
-                    sockaddr_in(d.sport, d.src).as_ptr(),
-                    sa as *mut u8,
-                    16,
-                );
+            if v6 {
+                let s6 = sockaddr_in6(d.sport, v4mapped_of(d.src));
+                unsafe {
+                    core::ptr::copy_nonoverlapping(s6.as_ptr(), sa as *mut u8, 28);
+                }
+            } else {
+                unsafe {
+                    core::ptr::copy_nonoverlapping(
+                        sockaddr_in(d.sport, d.src).as_ptr(),
+                        sa as *mut u8,
+                        16,
+                    );
+                }
             }
         }
         return n as u64;
@@ -48346,7 +48487,7 @@ fn udp_recv_or_block(
     if !range_ok_w(buf, len.min(MAX_DGRAM as u64).max(1)) {
         return EFAULT;
     }
-    if sa != 0 && !range_ok_w(sa, 16) {
+    if sa != 0 && !range_ok_w(sa, salen) {
         return EFAULT;
     }
     if dontwait {
@@ -48430,8 +48571,17 @@ pub fn fd_socket(domain: u64, ty: u64, _proto: u64) -> u64 {
         if _proto != 0 {
             return EPROTONOSUPPORT;
         }
-    } else if domain != 2 || !(base == 1 || base == 2) {
+    } else if domain != 2 && domain != AF_INET6 || !(base == 1 || base == 2) {
         return EAFNOSUPPORT;
+    }
+    if domain == AF_INET6 {
+        // AF_INET6: proto 0 or the matching transport (TCP 6 /
+        // UDP 17); anything else is EPROTONOSUPPORT like Linux.
+        const EPROTONOSUPPORT: u64 = (-93i64) as u64;
+        let want = if base == 1 { 6u64 } else { 17u64 };
+        if _proto != 0 && _proto != want {
+            return EPROTONOSUPPORT;
+        }
     }
     let Some(t) = cur_mut() else { return EBADF };
     let ofds = unsafe { &mut *core::ptr::addr_of_mut!(OFDS) };
@@ -48543,6 +48693,9 @@ pub fn fd_socket(domain: u64, ty: u64, _proto: u64) -> u64 {
             err: 0,
             o: SockO::default(),
             gen: sock_next_gen(),
+            v6: domain == AF_INET6,
+            l6: [0; 16],
+            pg6: None,
         });
         FdKind::Udp(si)
     } else {
@@ -48577,6 +48730,9 @@ pub fn fd_socket(domain: u64, ty: u64, _proto: u64) -> u64 {
             sndtimeo: 0,
             o: SockO::default(),
             gen: tcp_sock_next_gen(),
+            v6: domain == AF_INET6,
+            l6: [0; 16],
+            p6: [0; 16],
         });
         tcp_rxb(si).fill(0);
         FdKind::Tcp(si)
@@ -48943,8 +49099,57 @@ pub fn fd_bind(fd: u64, sa: u64, len: u64) -> u64 {
         k.ifindex = ifindex;
         return 0;
     }
-    let Some((port, _ip)) = parse_sockaddr(t.pml4, sa) else {
-        return EAFNOSUPPORT;
+    // AF_INET6 sockets take sockaddr_in6 (28 bytes): the family
+    // must be 10 (EINVAL otherwise, like inet6_bind), a mapped
+    // addr on a V6ONLY socket is EADDRNOTAVAIL, and a pure-v6
+    // addr has no wire here (EADDRNOTAVAIL). The as-passed addr
+    // rides `addr6` so the arms below can record l6.
+    let v6sock = match sid {
+        SockId::U(si) => unsafe { &*core::ptr::addr_of!(UDPSOCKS) }
+            .get(si)
+            .and_then(|s| s.as_ref())
+            .is_some_and(|k| k.v6),
+        SockId::T(si) => unsafe { &*core::ptr::addr_of!(TCPSOCKS) }
+            .get(si)
+            .and_then(|s| s.as_ref())
+            .is_some_and(|k| k.v6),
+        _ => false,
+    };
+    let (port, addr6) = if v6sock {
+        if len < 28 {
+            return EINVAL;
+        }
+        if !range_ok(sa, 28) {
+            return EFAULT;
+        }
+        let Some((port, a6)) = parse_sockaddr_in6(t.pml4, sa) else {
+            return EINVAL;
+        };
+        let v6only = match sid {
+            SockId::U(si) => unsafe { &*core::ptr::addr_of!(UDPSOCKS) }
+                .get(si)
+                .and_then(|s| s.as_ref())
+                .map(|k| k.o.v6only)
+                .unwrap_or(0),
+            SockId::T(si) => unsafe { &*core::ptr::addr_of!(TCPSOCKS) }
+                .get(si)
+                .and_then(|s| s.as_ref())
+                .map(|k| k.o.v6only)
+                .unwrap_or(0),
+            _ => 0,
+        };
+        if v6only != 0 && v4mapped(&a6).is_some() {
+            return EADDRNOTAVAIL;
+        }
+        if v6_bind_addr(&a6).is_none() {
+            return EADDRNOTAVAIL;
+        }
+        (port, Some(a6))
+    } else {
+        let Some((port, _ip)) = parse_sockaddr(t.pml4, sa) else {
+            return EAFNOSUPPORT;
+        };
+        (port, None)
     };
     match sid {
         // Netlink returned from its own arm above.
@@ -48982,6 +49187,9 @@ pub fn fd_bind(fd: u64, sa: u64, len: u64) -> u64 {
             };
             if let Some(k) = socks[si].as_mut() {
                 k.port = p;
+                if let Some(a6) = addr6 {
+                    k.l6 = a6;
+                }
             }
         }
         SockId::T(si) => {
@@ -49014,6 +49222,9 @@ pub fn fd_bind(fd: u64, sa: u64, len: u64) -> u64 {
             };
             if let Some(k) = socks[si].as_mut() {
                 k.port = p;
+                if let Some(a6) = addr6 {
+                    k.l6 = a6;
+                }
             }
         }
         SockId::P(_) | SockId::X(_) => {} // handled above — unreachable
@@ -49160,6 +49371,68 @@ fn sock_addr_buf(t: &mut Task, fd: u64, peer: bool) -> Result<([u8; 128], usize)
     let Some((port, ip)) = ep else {
         return Err(EBADF);
     };
+    // AF_INET6 sockets answer sockaddr_in6 (28 bytes), with the
+    // as-passed v6 addr — never a bare v4 struct.
+    let v6 = match ofd(t, fd).map(|o| &o.kind) {
+        Some(FdKind::Udp(i)) => unsafe { &*core::ptr::addr_of!(UDPSOCKS) }
+            .get(*i)
+            .and_then(|s| s.as_ref())
+            .is_some_and(|k| k.v6),
+        Some(FdKind::Tcp(i)) => unsafe { &*core::ptr::addr_of!(TCPSOCKS) }
+            .get(*i)
+            .and_then(|s| s.as_ref())
+            .is_some_and(|k| k.v6),
+        _ => false,
+    };
+    if v6 {
+        let a6 = match ofd(t, fd).map(|o| &o.kind) {
+            Some(FdKind::Udp(i)) => {
+                let k = unsafe { &*core::ptr::addr_of!(UDPSOCKS) }
+                    .get(*i)
+                    .and_then(|s| s.as_ref());
+                if peer {
+                    k.and_then(|k| k.pg6.map(|(_, a)| a))
+                        .unwrap_or_else(|| v4mapped_of(ip))
+                } else {
+                    k.map(|k| k.l6).unwrap_or([0; 16])
+                }
+            }
+            Some(FdKind::Tcp(i)) => {
+                let k = unsafe { &*core::ptr::addr_of!(TCPSOCKS) }
+                    .get(*i)
+                    .and_then(|s| s.as_ref());
+                if peer {
+                    k.map(|k| {
+                        if k.p6 == [0; 16] {
+                            v4mapped_of(ip)
+                        } else {
+                            k.p6
+                        }
+                    })
+                    .unwrap_or_else(|| v4mapped_of(ip))
+                } else {
+                    let est = k.is_some_and(|k| {
+                        matches!(
+                            k.state,
+                            TcpState::Estab
+                                | TcpState::CloseWait
+                                | TcpState::FinWait
+                                | TcpState::LastAck
+                        )
+                    });
+                    if est {
+                        v4mapped_of(ip)
+                    } else {
+                        k.map(|k| k.l6).unwrap_or([0; 16])
+                    }
+                }
+            }
+            _ => v4mapped_of(ip),
+        };
+        let s = sockaddr_in6(port, a6);
+        out[..28].copy_from_slice(&s);
+        return Ok((out, 28));
+    }
     let s = sockaddr_in(port, ip);
     out[..16].copy_from_slice(&s);
     Ok((out, 16))
@@ -49310,7 +49583,6 @@ pub fn fd_sendto(
 /// ephemeral bind, ARP route, wire transmit. `pay` is the
 /// already-staged datagram; callers hold the pointer gates.
 fn udp_send_core(t: &mut Task, si: usize, pay: &[u8], sa: u64, alen: u64, _nosig: bool) -> u64 {
-    const EAFNOSUPPORT: u64 = (-97i64) as u64;
     const EHOSTUNREACH: u64 = (-113i64) as u64;
     const EADDRNOTAVAIL: u64 = (-99i64) as u64;
     const EMSGSIZE: u64 = (-90i64) as u64;
@@ -49337,15 +49609,31 @@ fn udp_send_core(t: &mut Task, si: usize, pay: &[u8], sa: u64, alen: u64, _nosig
     //     BIND_UDP on the ephemeral wildcard.
     let mut dest = None;
     if sa != 0 {
-        if alen < 8 {
-            return EINVAL;
+        // v6 sockets resolve sockaddr_in6 (mapped -> v4) via the
+        // shared resolver; v4 keeps its own len/range gates.
+        let v6 = unsafe { &*core::ptr::addr_of!(UDPSOCKS) }
+            .get(si)
+            .and_then(|s| s.as_ref())
+            .is_some_and(|k| k.v6);
+        if !v6 {
+            if alen < 8 {
+                return EINVAL;
+            }
+            if !range_ok(sa, 8) {
+                return EFAULT;
+            }
         }
-        if !range_ok(sa, 8) {
-            return EFAULT;
-        }
-        let Some(pa) = parse_sockaddr(t.pml4, sa) else {
-            return EAFNOSUPPORT;
+        let v6only = unsafe { &*core::ptr::addr_of!(UDPSOCKS) }
+            .get(si)
+            .and_then(|s| s.as_ref())
+            .map(|k| k.o.v6only)
+            .unwrap_or(0)
+            != 0;
+        let (dport, dip, _a6) = match resolve_inet_dest(t, sa, alen, v6, v6only) {
+            Ok(v) => v,
+            Err(e) => return e,
         };
+        let pa = (dport, dip);
         if !ll_net_allow(t, pa.0, LL_NET_CONNECT_SEND_UDP) {
             return (-13i64) as u64; // EACCES
         }
@@ -50757,6 +51045,19 @@ pub fn fd_setsockopt(fd: u64, level: u64, optname: u64, optval: u64, optlen: u64
                     "reno" => 1,
                     _ => return ENOENT,
                 };
+            }
+            _ => return ENOPROTOOPT,
+        },
+        // ---- IPPROTO_IPV6 — AF_INET6 sockets only ----
+        IPPROTO_IPV6 if tab <= 1 => match optname {
+            IPV6_V6ONLY => {
+                // IPV6_V6ONLY: 0/1 only; a v4 socket answers
+                // ENOPROTOOPT like Linux.
+                if !sock_is_v6(tab, i) {
+                    return ENOPROTOOPT;
+                }
+                let v = rv!(4);
+                o.v6only = if v != 0 { 1 } else { 0 };
             }
             _ => return ENOPROTOOPT,
         },
@@ -55178,6 +55479,11 @@ struct TcpSock {
     /// Mint generation — a freed+reused slot fails the gen
     /// check in every wait-key consumer.
     gen: u64,
+    /// AF_INET6 socket (dual-stack): `l6` bound local v6 addr,
+    /// `p6` as-connected peer v6 addr; wire fields stay IPv4.
+    v6: bool,
+    l6: [u8; 16],
+    p6: [u8; 16],
     /// getsockopt/setsockopt option blob.
     o: SockO,
 }
@@ -55495,10 +55801,20 @@ fn wake_accept(li: usize) {
             }
         }
         if t.wait_ptr2 != 0 {
-            // sockaddr_out requested — the peer's address.
+            // sockaddr_out requested — the peer's address
+            // (sockaddr_in6 on a v6 listener).
             let socks = unsafe { &*core::ptr::addr_of!(TCPSOCKS) };
             if let Some(c) = socks[ci].as_ref() {
-                let _ = write_task_bytes(t.pml4, t.wait_ptr2, &sockaddr_in(c.peer_port, c.peer_ip));
+                if c.v6 {
+                    let _ = write_task_bytes(
+                        t.pml4,
+                        t.wait_ptr2,
+                        &sockaddr_in6(c.peer_port, c.p6),
+                    );
+                } else {
+                    let _ =
+                        write_task_bytes(t.pml4, t.wait_ptr2, &sockaddr_in(c.peer_port, c.peer_ip));
+                }
             }
             t.wait_ptr2 = 0;
         }
@@ -55534,7 +55850,6 @@ fn wake_tcp_recv(ci: usize) {
         // AFTER the task is disarmed: a still-armed sleeper would
         // be served a second time by the nested wake (unix_wake
         // documents the same disarm-before-attach rule).
-        let (pport, pip) = (k.peer_port, k.peer_ip);
         let mut winup = false;
         // wait_len's packed offset is the caller's delivered-byte
         // count: 0 for a fresh recv, >0 only for a WAITALL/recvmsg
@@ -55554,7 +55869,7 @@ fn wake_tcp_recv(ci: usize) {
                 if t.wait_ptr2 & TCPW_SCATTER == 0 && t.wait_ptr2 != 0 && (v as i64) >= 0 {
                     // recvfrom's peer sockaddr — success only,
                     // EFAULT like move_addr_to_user on a bad copy.
-                    if !write_task_bytes(t.pml4, t.wait_ptr2, &sockaddr_in(pport, pip)) {
+                    if !tcp_write_peer_sa(t, k, t.wait_ptr2) {
                         t.ctx.rax = (-14i64) as u64;
                     } else {
                         t.ctx.rax = v;
@@ -55632,10 +55947,8 @@ fn wake_tcp_recv(ci: usize) {
             // after a successful recv, never on -sk_err). A
             // failed copy is EFAULT like Linux's
             // move_addr_to_user.
-            if (t.ctx.rax as i64) >= 0 {
-                if !write_task_bytes(t.pml4, t.wait_ptr2, &sockaddr_in(pport, pip)) {
-                    t.ctx.rax = (-14i64) as u64; // EFAULT
-                }
+            if (t.ctx.rax as i64) >= 0 && !tcp_write_peer_sa(t, k, t.wait_ptr2) {
+                t.ctx.rax = (-14i64) as u64; // EFAULT
             }
             t.wait_ptr2 = 0;
         }
@@ -55924,6 +56237,13 @@ pub fn tcp_rx(
         lo.cookie = SOCK_COOKIE.fetch_add(1, core::sync::atomic::Ordering::Relaxed) + 1;
         let cins = socks[li].as_ref().map(|k| k.ns).unwrap_or(0);
         nettab_share(cins);
+        // sk_clone inheritance: the child keeps the listener's
+        // dual-stack shape (v6 + bound l6); its peer is the
+        // connecting v4 addr, mapped when the listener is v6.
+        let (lv6, ll6) = socks[li]
+            .as_ref()
+            .map(|k| (k.v6, k.l6))
+            .unwrap_or((false, [0; 16]));
         socks[ci] = Some(TcpSock {
             ns: cins,
             port: dport,
@@ -55949,6 +56269,9 @@ pub fn tcp_rx(
             sndtimeo: lsnd,
             o: lo,
             gen: tcp_sock_next_gen(),
+            v6: lv6,
+            l6: ll6,
+            p6: if lv6 { v4mapped_of(src_ip) } else { [0; 16] },
         });
         tcp_rxb(ci).fill(0);
         // SYN-ACK from the child: seq=isn, ack=their seq+1.
@@ -55982,6 +56305,70 @@ pub fn tcp_rx(
     );
 }
 
+/// Resolve a connect/sendto destination for an inet socket:
+/// (port, v4, as-passed-v6-or-None) — the resolved destination of
+/// resolve_inet_dest.
+type InetDest = (u16, [u8; 4], Option<[u8; 16]>);
+
+/// v4 sockets parse sockaddr_in; v6 sockets parse sockaddr_in6
+/// and map to v4. Returns (port, v4, as-passed-v6-or-None) or
+/// an errno. A mapped addr on a V6ONLY socket is EADDRNOTAVAIL;
+/// :: is EADDRNOTAVAIL, a real pure-v6 addr ENETUNREACH.
+fn resolve_inet_dest(
+    t: &mut Task,
+    sa: u64,
+    len: u64,
+    v6: bool,
+    v6only: bool,
+) -> Result<InetDest, u64> {
+    const EAFNOSUPPORT: u64 = (-97i64) as u64;
+    const EADDRNOTAVAIL: u64 = (-99i64) as u64;
+    const ENETUNREACH: u64 = (-101i64) as u64;
+    if v6 {
+        if len < 28 {
+            return Err(EINVAL);
+        }
+        if !range_ok(sa, 28) {
+            return Err(EFAULT);
+        }
+        let Some((port, a6)) = parse_sockaddr_in6(t.pml4, sa) else {
+            return Err(EINVAL);
+        };
+        if v6only && v4mapped(&a6).is_some() {
+            return Err(EADDRNOTAVAIL);
+        }
+        let Some(dip) = v6_peer_addr(&a6) else {
+            return Err(if a6 == [0u8; 16] {
+                EADDRNOTAVAIL
+            } else {
+                ENETUNREACH
+            });
+        };
+        return Ok((port, dip, Some(a6)));
+    }
+    let Some((port, dip)) = parse_sockaddr(t.pml4, sa) else {
+        return Err(EAFNOSUPPORT);
+    };
+    Ok((port, dip, None))
+}
+
+/// Write a TCP socket's peer sockaddr to `sa` in `t`'s tables:
+/// sockaddr_in6 (28 B) on v6 sockets, sockaddr_in (16 B) on v4.
+/// A never-set p6 falls back to the mapped wire peer. False
+/// when the copy faults (EFAULT at the caller).
+fn tcp_write_peer_sa(t: &mut Task, k: &TcpSock, sa: u64) -> bool {
+    if k.v6 {
+        let p6 = if k.p6 == [0; 16] {
+            v4mapped_of(k.peer_ip)
+        } else {
+            k.p6
+        };
+        write_task_bytes(t.pml4, sa, &sockaddr_in6(k.peer_port, p6))
+    } else {
+        write_task_bytes(t.pml4, sa, &sockaddr_in(k.peer_port, k.peer_ip))
+    }
+}
+
 /// Initiate a connection: SYN out, then block (with a ~10s
 /// deadline) for the SYN-ACK — unless loopback completed it inline.
 pub fn fd_connect(ctx: &mut UCtx, fd: u64, sa: u64, len: u64) -> u64 {
@@ -56009,6 +56396,16 @@ pub fn fd_connect(ctx: &mut UCtx, fd: u64, sa: u64, len: u64) -> u64 {
             return if fam == 16 { 0 } else { EAFNOSUPPORT };
         }
     }
+    // v6 sockets need the full sockaddr_in6 — a short addrlen is
+    // EINVAL before the generic EFAULT gate below runs.
+    let v6conn = match ofd(t, fd).map(|o| &o.kind) {
+        Some(FdKind::Udp(i)) => sock_is_v6(0, *i),
+        Some(FdKind::Tcp(i)) => sock_is_v6(1, *i),
+        _ => false,
+    };
+    if v6conn && len < 28 {
+        return EINVAL;
+    }
     if len < 8 || !range_ok(sa, 8) {
         return EFAULT;
     }
@@ -56017,8 +56414,16 @@ pub fn fd_connect(ctx: &mut UCtx, fd: u64, sa: u64, len: u64) -> u64 {
     // re-connect just re-pins (Linux semantics; AF_UNSPEC
     // disconnect won't parse_sockaddr, giving EAFNOSUPPORT).
     if let Some(FdKind::Udp(ui)) = ofd(t, fd).map(|o| &o.kind) {
-        let Some((dport, dip)) = parse_sockaddr(t.pml4, sa) else {
-            return EAFNOSUPPORT;
+        let ui = *ui;
+        let v6only = unsafe { &*core::ptr::addr_of!(UDPSOCKS) }
+            .get(ui)
+            .and_then(|s| s.as_ref())
+            .map(|k| k.o.v6only)
+            .unwrap_or(0)
+            != 0;
+        let (dport, dip, a6) = match resolve_inet_dest(t, sa, len, v6conn, v6only) {
+            Ok(v) => v,
+            Err(e) => return e,
         };
         // Landlock ABI v10: CONNECT_SEND_UDP on the remote port —
         // upstream's security_socket_connect precedes the protocol
@@ -56034,7 +56439,7 @@ pub fn fd_connect(ctx: &mut UCtx, fd: u64, sa: u64, len: u64) -> u64 {
             return EHOSTUNREACH;
         }
         let socks = unsafe { &mut *core::ptr::addr_of_mut!(UDPSOCKS) };
-        let Some(k) = socks[*ui].as_mut() else {
+        let Some(k) = socks[ui].as_mut() else {
             return EBADF;
         };
         if k.port == 0 {
@@ -56058,6 +56463,9 @@ pub fn fd_connect(ctx: &mut UCtx, fd: u64, sa: u64, len: u64) -> u64 {
         };
         k.peer = Some((dport, ip));
         k.peer_given = Some((dport, dip));
+        if let Some(a6) = a6 {
+            k.pg6 = Some((dport, a6));
+        }
         return 0;
     }
     let Some(si) = (match ofd(t, fd).map(|o| &o.kind) {
@@ -56066,8 +56474,15 @@ pub fn fd_connect(ctx: &mut UCtx, fd: u64, sa: u64, len: u64) -> u64 {
     }) else {
         return EBADF;
     };
-    let Some((dport, dip)) = parse_sockaddr(t.pml4, sa) else {
-        return EAFNOSUPPORT;
+    let v6only = unsafe { &*core::ptr::addr_of!(TCPSOCKS) }
+        .get(si)
+        .and_then(|s| s.as_ref())
+        .map(|k| k.o.v6only)
+        .unwrap_or(0)
+        != 0;
+    let (dport, dip, a6) = match resolve_inet_dest(t, sa, len, v6conn, v6only) {
+        Ok(v) => v,
+        Err(e) => return e,
     };
     // Landlock ABI v4: CONNECT_TCP on the remote port — checked
     // before routing like upstream's security_socket_connect.
@@ -56113,6 +56528,9 @@ pub fn fd_connect(ctx: &mut UCtx, fd: u64, sa: u64, len: u64) -> u64 {
         k.peer_ip = peer;
         k.peer_port = dport;
         k.peer_mac = mac;
+        if let Some(a6) = a6 {
+            k.p6 = a6;
+        }
         k.snd_nxt = tcp_isn(peer, k.port, dport).wrapping_add(1);
         k.state = TcpState::SynSent;
         TCP_ACTIVE_OPENS.fetch_add(1, core::sync::atomic::Ordering::Relaxed);
@@ -56390,7 +56808,12 @@ pub fn fd_accept(ctx: &mut UCtx, fd: u64, sa: u64, _alen: u64, flags: u64) -> u6
         return EINVAL;
     }
     let Some(t) = cur_mut() else { return EBADF };
-    if sa != 0 && !range_ok_w(sa, 16) {
+    // v6 listeners report the peer as sockaddr_in6 (28 bytes).
+    let acc_v6 = match ofd(t, fd).map(|o| &o.kind) {
+        Some(FdKind::Tcp(i)) => sock_is_v6(1, *i),
+        _ => false,
+    };
+    if sa != 0 && !range_ok_w(sa, if acc_v6 { 28 } else { 16 }) {
         return EFAULT;
     }
     if let Some(FdKind::Unix(li)) = ofd(t, fd).map(|o| &o.kind) {
@@ -56509,9 +56932,9 @@ pub fn fd_accept(ctx: &mut UCtx, fd: u64, sa: u64, _alen: u64, flags: u64) -> u6
             k.backlog[j - 1] = k.backlog[j];
         }
         k.blen -= 1;
-        let (pip, pport) = {
+        let (pip, pport, p6, cv6) = {
             let c = socks[ci].as_ref().unwrap();
-            (c.peer_ip, c.peer_port)
+            (c.peer_ip, c.peer_port, c.p6, c.v6)
         };
         let Some(t) = cur_mut() else { return EBADF };
         let fd = match tcp_mint_fd(t, ci, flags & SOCK_CLOEXEC != 0) {
@@ -56524,10 +56947,21 @@ pub fn fd_accept(ctx: &mut UCtx, fd: u64, sa: u64, _alen: u64, flags: u64) -> u6
             }
         };
         if sa != 0 {
-            // SAFETY: sa validated writable above; all 16 bytes
-            // come from the zeroed sockaddr_in.
-            unsafe {
-                core::ptr::copy_nonoverlapping(sockaddr_in(pport, pip).as_ptr(), sa as *mut u8, 16);
+            // SAFETY: sa validated writable above (28 bytes for
+            // a v6 listener, 16 otherwise).
+            if cv6 {
+                let s6 = sockaddr_in6(pport, p6);
+                unsafe {
+                    core::ptr::copy_nonoverlapping(s6.as_ptr(), sa as *mut u8, 28);
+                }
+            } else {
+                unsafe {
+                    core::ptr::copy_nonoverlapping(
+                        sockaddr_in(pport, pip).as_ptr(),
+                        sa as *mut u8,
+                        16,
+                    );
+                }
             }
         }
         return fd;
@@ -56763,12 +57197,10 @@ fn tcp_recv_park_all(
             t.state = TaskState::Runnable;
             let mut ret = v;
             if !scat && sa != 0 && (v as i64) >= 0 {
-                let (pip, pport) = tcp_socks()[si]
-                    .as_ref()
-                    .map(|k| (k.peer_ip, k.peer_port))
-                    .unwrap_or(([0; 4], 0));
-                if !write_task_bytes(t.pml4, sa, &sockaddr_in(pport, pip)) {
-                    ret = EFAULT_;
+                if let Some(k) = tcp_socks()[si].as_ref() {
+                    if !tcp_write_peer_sa(t, k, sa) {
+                        ret = EFAULT_;
+                    }
                 }
             }
             if consumed {
@@ -56830,7 +57262,7 @@ fn tcp_recv_or_block(
             let e = core::mem::take(&mut k.err);
             if e == 0 && sa != 0 {
                 if let Some(t) = cur_mut() {
-                    if !write_task_bytes(t.pml4, sa, &sockaddr_in(k.peer_port, k.peer_ip)) {
+                    if !tcp_write_peer_sa(t, k, sa) {
                         return EFAULT;
                     }
                 }
@@ -56848,7 +57280,7 @@ fn tcp_recv_or_block(
         if len == 0 {
             if sa != 0 {
                 if let Some(t) = cur_mut() {
-                    if !write_task_bytes(t.pml4, sa, &sockaddr_in(k.peer_port, k.peer_ip)) {
+                    if !tcp_write_peer_sa(t, k, sa) {
                         return EFAULT;
                     }
                 }
@@ -56884,7 +57316,7 @@ fn tcp_recv_or_block(
                 }
                 if sa != 0 {
                     if let Some(t) = cur_mut() {
-                        if !write_task_bytes(t.pml4, sa, &sockaddr_in(k.peer_port, k.peer_ip)) {
+                        if !tcp_write_peer_sa(t, k, sa) {
                             return EFAULT;
                         }
                     }
@@ -56899,7 +57331,7 @@ fn tcp_recv_or_block(
         if k.fin_rx || k.shut & 1 != 0 || k.state == TcpState::Closed {
             if sa != 0 {
                 if let Some(t) = cur_mut() {
-                    if !write_task_bytes(t.pml4, sa, &sockaddr_in(k.peer_port, k.peer_ip)) {
+                    if !tcp_write_peer_sa(t, k, sa) {
                         return EFAULT;
                     }
                 }
@@ -57002,12 +57434,10 @@ fn tcp_recv_or_block(
                 // on a non-negative result; a failed copy is
                 // EFAULT like move_addr_to_user.
                 if (v as i64) >= 0 {
-                    let (pip, pport) = tcp_socks()[si]
-                        .as_ref()
-                        .map(|k| (k.peer_ip, k.peer_port))
-                        .unwrap_or(([0; 4], 0));
-                    if !write_task_bytes(t.pml4, t.wait_ptr2, &sockaddr_in(pport, pip)) {
-                        ret = (-14i64) as u64; // EFAULT
+                    if let Some(k) = tcp_socks()[si].as_ref() {
+                        if !tcp_write_peer_sa(t, k, t.wait_ptr2) {
+                            ret = (-14i64) as u64; // EFAULT
+                        }
                     }
                 }
                 t.wait_ptr2 = 0;
