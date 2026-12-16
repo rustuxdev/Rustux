@@ -109,7 +109,7 @@ jobs:
              grep -qE "qemu exit (1[2-9][0-9]|2[0-9][0-9])" boot.log; } && \
            ! grep -q "^boot test: PASS" boot.log; then
           echo "::warning::QEMU aborted (flaky TCG ahci assert) — retrying once"
-          timeout 1500 make run QEMU="qemu-system-x86_64 $ACCEL" RUN_TIMEOUT=1400 2>&1 | tee boot.log || true
+          timeout 1500 make run QEMU="qemu-system-x86_64 $ACCEL" RUN_TIMEOUT=1400 2>&1 | tee boot-retry.log || true
         fi
     - name: Check boot log
       if: always()
@@ -118,16 +118,54 @@ jobs:
         grep -q "(zero leak)" boot.log
         ! grep -qE ": [1-9][0-9]* failures" boot.log
 
-    # The boot log is the only post-mortem for a hung or
-    # summary-less run (runs 48132676706, 48127237194): keep it
-    # one click away instead of an API log download.
-    - name: Upload boot log on failure
-      if: failure()
+    - name: Triage boot logs
+      if: always()
+      run: |
+        logs=()
+        for log in boot.log boot-retry.log; do
+          [ -f "$log" ] && logs+=("$log")
+        done
+        echo "Boot log triage"
+        if [ "${#logs[@]}" -eq 0 ]; then
+          echo "No boot logs found"
+          exit 0
+        fi
+        awk '
+          /pid [0-9]+ exit\([-]?[0-9]+\)/ {
+            if ($0 ~ /pid [0-9]+ exit\(0\)/) zero++
+            else nonzero++
+          }
+          END {
+            printf "Per-task exits: exit(0)=%d; non-zero=%d\n", zero, nonzero
+          }
+        ' "${logs[@]}"
+        echo "Failure markers:"
+        if ! grep -hE 'FAIL|PANIC|EXCEPTION|TRIPWIRE' "${logs[@]}"; then
+          echo "(none)"
+        fi
+        timestamp=$(grep -hoE '\[[[:space:]]*[0-9]+\.[0-9]+\]' "${logs[@]}" | tail -n 1 || true)
+        if [ -n "$timestamp" ]; then
+          echo "Last guest timestamp: $timestamp"
+        else
+          echo "Last guest timestamp: not found"
+        fi
+        frame_line=$(grep -hE 'frames .* -> .*' "${logs[@]}" | tail -n 1 || true)
+        if [ -n "$frame_line" ]; then
+          echo "Frame accounting: printed ($frame_line)"
+        else
+          echo "Frame accounting: not printed"
+        fi
+
+    # Keep boot logs one click away for both successful and failed runs.
+    - name: Upload boot logs
+      if: always()
       uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
       with:
-        name: boot-log
-        path: boot.log
-        retention-days: 7
+        name: boot-log-${{ github.run_id }}
+        path: |
+          boot.log
+          boot-retry.log
+        retention-days: 14
 
   audit:
     name: Dependency audit
