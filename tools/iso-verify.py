@@ -163,9 +163,60 @@ def check_gpt(img, results):
         results.append(("FAIL", f"GPT alternate LBA {alt} != image size "
                         f"in 512B sectors - 1 ({total512 - 1})"))
         return
+    entries_lba = u32(hdr, 72)
+    num_entries = u32(hdr, 80)
+    entry_size = u32(hdr, 84)
+    entries_crc = u32(hdr, 88)
+    first_usable = struct.unpack_from("<Q", hdr, 40)[0]
+    last_usable = struct.unpack_from("<Q", hdr, 48)[0]
+    if entry_size < 128:
+        results.append(("FAIL", f"GPT partition entry size {entry_size} "
+                        "is less than 128"))
+        return
+    if num_entries == 0 or num_entries > 4096:
+        results.append(("FAIL", f"GPT partition entry count {num_entries} "
+                        "is invalid"))
+        return
+    entries_bytes = num_entries * entry_size
+    entries_offset = entries_lba * 512
+    if entries_offset + entries_bytes > len(img):
+        results.append(("FAIL", "GPT partition entry table outside image"))
+        return
+    entries = img[entries_offset:entries_offset + entries_bytes]
+    if zlib.crc32(entries) & 0xFFFFFFFF != entries_crc:
+        results.append(("FAIL", "GPT partition entry table CRC mismatch"))
+        return
+
+    partitions = []
+    for i in range(num_entries):
+        entry = entries[i * entry_size:(i + 1) * entry_size]
+        if entry[:16] == b"\0" * 16:
+            continue
+        start, end = struct.unpack_from("<QQ", entry, 32)
+        if start == 0 and end == 0:
+            continue
+        if start > end:
+            results.append(("FAIL", f"GPT partition {i + 1} has "
+                            f"start LBA {start} after end LBA {end}"))
+            return
+        if start < first_usable or end > last_usable:
+            results.append(("FAIL", f"GPT partition {i + 1} range "
+                            f"{start}-{end} outside usable LBAs "
+                            f"{first_usable}-{last_usable}"))
+            return
+        partitions.append((start, end))
+
+    partitions.sort()
+    for previous, current in zip(partitions, partitions[1:]):
+        if current[0] <= previous[1]:
+            results.append(("FAIL", f"GPT partition overlap "
+                            f"{previous[0]}-{previous[1]} with "
+                            f"{current[0]}-{current[1]}"))
+            return
+
     results.append(("PASS", "GPT header at byte 512 valid "
                     f"(rev 0x{u32(hdr, 8):08x}, entries LBA "
-                    f"{u32(hdr, 72)} x {u32(hdr, 80)}, alternate LBA "
+                    f"{entries_lba} x {num_entries}, alternate LBA "
                     f"{alt})"))
 
 

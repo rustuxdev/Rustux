@@ -127,10 +127,9 @@ def build_valid_iso():
 
     entries = bytearray(128 * 128)
     guid = bytes.fromhex("af3dc60f838447728e793d69d8477de4")
-    esp_entry = entries[:128]
-    esp_entry[:16] = guid
-    esp_entry[16:32] = bytes.fromhex("aaf03d4273a34b008b1e5c9e0a0f9c05")
-    struct.pack_into("<QQ", esp_entry, 32, 2048, 2200)
+    entries[:16] = guid
+    entries[16:32] = bytes.fromhex("aaf03d4273a34b008b1e5c9e0a0f9c05")
+    struct.pack_into("<QQ", entries, 32, 2048, 2200)
 
     data[SECTOR512:2 * SECTOR512] = hdr
     data[2 * SECTOR512:2 * SECTOR512 + len(entries)] = entries
@@ -176,6 +175,18 @@ class IsoVerifyTests(unittest.TestCase):
         proc, output = self.run_verify(bytes(image))
         self.assertNotEqual(proc.returncode, 0)
         self.assertIn("GPT header CRC mismatch", output)
+
+    def test_bad_gpt_entries_crc_fails(self):
+        image = bytearray(build_valid_iso())
+        struct.pack_into("<I", image, 512 + 88, 0)
+        hdr = bytearray(image[512:1024])
+        struct.pack_into("<I", hdr, 16, 0)
+        struct.pack_into("<I", hdr, 16,
+                         zlib.crc32(bytes(hdr[:92])) & 0xffffffff)
+        image[512:1024] = hdr
+        proc, output = self.run_verify(bytes(image))
+        self.assertNotEqual(proc.returncode, 0)
+        self.assertIn("GPT partition entry table CRC mismatch", output)
 
     def test_overlapping_gpt_partitions_fail(self):
         image = bytearray(build_valid_iso())

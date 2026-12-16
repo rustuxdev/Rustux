@@ -14,9 +14,17 @@ PART_LBA = 2048
 LINUX_FS_GUID = bytes.fromhex("af3dc60f838447728e793d69d8477de4")
 
 
-def main() -> None:
+def main() -> int:
+    if len(sys.argv) != 3:
+        print("usage: mkgpt.py <out.img> <ext4.img>", file=sys.stderr)
+        return 2
     out, ext4 = sys.argv[1], sys.argv[2]
-    ext4_data = open(ext4, "rb").read()
+    try:
+        with open(ext4, "rb") as f:
+            ext4_data = f.read()
+    except OSError as e:
+        print(f"cannot read {ext4}: {e}", file=sys.stderr)
+        return 1
     part_sectors = (len(ext4_data) + SECTOR - 1) // SECTOR
     last_lba = PART_LBA + part_sectors - 1
     backup = DISK_SECTORS - 1
@@ -72,9 +80,14 @@ def main() -> None:
     struct.pack_into(
         "<I", bh, 16, zlib.crc32(bytes(bh[:16] + b"\0\0\0\0" + bh[20:92])))
     img[backup * SECTOR:(backup + 1) * SECTOR] = bh
-    with open(out, "wb") as f:
-        f.write(img)
+    try:
+        with open(out, "wb") as f:
+            f.write(img)
+    except OSError as e:
+        print(f"cannot write {out}: {e}", file=sys.stderr)
+        return 1
+    return 0
 
 
 if __name__ == "__main__":
-    main()
+    sys.exit(main())
