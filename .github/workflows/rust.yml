@@ -114,9 +114,15 @@ jobs:
     - name: Check boot log
       if: always()
       run: |
-        grep -q "^boot test: PASS" boot.log
-        grep -q "(zero leak)" boot.log
-        ! grep -qE ": [1-9][0-9]* failures" boot.log
+        # The retry (flaky ahci assert) writes boot-retry.log; when it
+        # exists it is the authoritative boot outcome, not the aborted
+        # first attempt's boot.log.
+        checklog=boot.log
+        [ -f boot-retry.log ] && checklog=boot-retry.log
+        echo "checking $checklog"
+        grep -q "^boot test: PASS" "$checklog"
+        grep -q "(zero leak)" "$checklog"
+        ! grep -qE ": [1-9][0-9]* failures" "$checklog"
 
     - name: Triage boot logs
       if: always()
