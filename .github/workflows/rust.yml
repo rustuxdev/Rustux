@@ -83,6 +83,8 @@ jobs:
         sudo apt-get install -y qemu-system-x86 ovmf mtools e2fsprogs genisoimage gcc-multilib
     - name: Install Rust target
       run: rustup target add x86_64-unknown-uefi
+    - name: Check mkinitrd recipe pairs
+      run: python3 tools/check-mkinitrd.py
     - name: Build and boot
       run: |
         # Pure TCG on the shared 2-core runners runs ~2% real-time —
