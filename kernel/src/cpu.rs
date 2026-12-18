@@ -522,11 +522,30 @@ extern "win64" fn report_frame(f: &mut TrapFrame, regs: *mut SavedRegs) {
         let mut dr6: u64 = 0;
         // SAFETY: reading dr6 is always valid at CPL0.
         unsafe { core::arch::asm!("mov {}, dr6", out(reg) dr6) };
-        if dr6 & 1 != 0 {
-            let mut dr0: u64 = 0;
-            // SAFETY: reading dr0 is always valid at CPL0.
-            unsafe { core::arch::asm!("mov {}, dr0", out(reg) dr0) };
-            let val = unsafe { (dr0 as *const u64).read() };
+        if dr6 & 0xF != 0 {
+            // Rotating 4-slot trap: pick the dr that fired and read
+            // its watched qword. Only the corruption signature (a
+            // tasks-table-shaped value) gets the full crime scene;
+            // ordinary fill rewrites of watched frames stay silent.
+            let slot = (dr6 & 0xF).trailing_zeros() as u32;
+            let mut drn: u64 = 0;
+            // SAFETY: reading dr0-dr3 is always valid at CPL0.
+            unsafe {
+                match slot {
+                    0 => core::arch::asm!("mov {}, dr0", out(reg) drn),
+                    1 => core::arch::asm!("mov {}, dr1", out(reg) drn),
+                    2 => core::arch::asm!("mov {}, dr2", out(reg) drn),
+                    _ => core::arch::asm!("mov {}, dr3", out(reg) drn),
+                }
+            };
+            let val = unsafe { (drn as *const u64).read() };
+            if !(crate::user::in_tasks_table(val) && val & 0xf == 0) {
+                // Not the corruption signature — silent fast resume.
+                // SAFETY: clearing dr6 sticky bits is always valid at CPL0.
+                unsafe { core::arch::asm!("mov dr6, {}", in(reg) 0u64) };
+                return;
+            }
+            let mut dr0: u64 = drn;
             let tn = crate::user::cur_exe();
             let _ = writeln!(
                 u,

@@ -96,6 +96,27 @@ pub fn kernel_pml4() -> u64 {
 
 #[inline]
 unsafe fn write64(addr: u64, v: u64) {
+    // hunt-hook: a qword write whose VALUE lands in the kernel-image
+    // statics window (0x39000000..0x39600000 covers the tasks table
+    // across builds) is the corruption signature - no legitimate
+    // physmap write carries such a value (PTEs/links are page-aligned
+    // frames, never in the reserved kernel-image range). Capture the
+    // raw stack so offline .text matching can resolve the caller.
+    if (0x39000000..0x39600000).contains(&v) && v & 0xf == 0 {
+        use core::fmt::Write as _;
+        let mut u = unsafe { crate::uart::Uart16550::new(crate::uart::COM1) };
+        u.init();
+        let sp: u64;
+        unsafe { core::arch::asm!("mov {}, rsp", out(reg) sp) };
+        let _ = write!(u, "rustux: write64hook: TASKPTR WRITE target={:#x} val={:#x} stack:", addr, v);
+        for i in 0..10u64 {
+            // SAFETY: reading a few qwords above rsp - the stack is
+            // valid memory; torn reads only affect diagnostics.
+            let w = unsafe { ((sp + i * 8) as *const u64).read() };
+            let _ = write!(u, " {:#x}", w);
+        }
+        let _ = writeln!(u);
+    }
     // SAFETY: callers only name phys addresses the kernel owns —
     // pmap() lands them on the identity map pre-switch, the physmap
     // after.

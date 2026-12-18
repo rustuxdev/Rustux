@@ -8519,7 +8519,7 @@ impl Task {
 /// are addresses inside the static tasks table — whose position moves
 /// with every kernel build. Never hardcode the range (16 boots went
 /// blind that way): compute it from the table itself.
-fn in_tasks_table(v: u64) -> bool {
+pub fn in_tasks_table(v: u64) -> bool {
     let base = core::ptr::addr_of!(TASKS) as u64;
     let end = base + core::mem::size_of::<[Option<Task>; MAX_TASKS]>() as u64;
     (base..end).contains(&v)
@@ -15687,7 +15687,7 @@ pub fn sys_brk(addr: u64) -> u64 {
 // Entry: (pa, va, pml4, legit-positions bitmap, reported flag).
 // Registration is circular: late frames overwrite the oldest — the
 // corruption strikes method-invocation fills, which are always recent.
-static mut MUTREG: [(u64, u64, u64, [u64; 8], u64); 4096] = [(0, 0, 0, [0; 8], 0); 4096];
+static mut MUTREG: [(u64, u64, u64, [u64; 8], u64, u64); 4096] = [(0, 0, 0, [0; 8], 0, 0); 4096];
 static MUTREG_N: core::sync::atomic::AtomicUsize = core::sync::atomic::AtomicUsize::new(0);
 static MUTREG_CURSOR: core::sync::atomic::AtomicUsize = core::sync::atomic::AtomicUsize::new(0);
 
@@ -15758,7 +15758,7 @@ pub fn mutscan_tick(rip: u64) {
         // only the reported flag mutates after; reads tear at worst
         // into a skipped scan, never a bad address — pa is always a
         // real frame or 0.
-        let (pa, va, pml4, legit, reported) = unsafe { MUTREG[idx] };
+        let (pa, va, pml4, legit, reported, regtick) = unsafe { MUTREG[idx] };
         if pa == 0 || reported != 0 {
             continue;
         }
@@ -15783,9 +15783,41 @@ pub fn mutscan_tick(rip: u64) {
                 let tick = crate::apic::TICKS.load(Relaxed);
                 let _ = writeln!(
                     u,
-                    "rustux: mutscan: HIT frame={:#x} va={:#x} off={:#x} val={:#x} tick={} rip={:#x} task={} pml4={:#x}",
-                    pa, va + i as u64 * 8, i * 8, w, tick, rip, tn, pml4
+                    "rustux: mutscan: HIT frame={:#x} va={:#x} off={:#x} val={:#x} tick={} lat={} rip={:#x} task={} pml4={:#x}",
+                    pa,
+                    va + i as u64 * 8,
+                    i * 8,
+                    w,
+                    tick,
+                    tick as u64 - regtick,
+                    rip,
+                    tn,
+                    pml4
                 );
+                // Neighborhood dump: 4 qwords either side of the hit,
+                // plus a shape annotation per qword (. = matches file
+                // or is zero-ish benign, T = tasks-table shaped,
+                // x = anything else) — reveals whether the write is a
+                // lone scalar or part of a wider structure/block.
+                {
+                    let _ = write!(u, "rustux: mutscan: nbhd");
+                    let lo = (i as i64 - 4).max(0) as usize;
+                    let hi = (i + 5).min(512);
+                    for j in lo..hi {
+                        // SAFETY: same frame read as the scan itself.
+                        let q = unsafe { base.add(j).read() };
+                        let shape = if in_tasks_table(q) && q & 0xf == 0 {
+                            'T'
+                        } else if q == 0 {
+                            '.'
+                        } else {
+                            'x'
+                        };
+                        let mark = if j == i { '*' } else { ' ' };
+                        let _ = write!(u, " {}{}:{:x}={:#x}", mark, shape, j * 8, q);
+                    }
+                    let _ = writeln!(u);
+                }
                 // Capture the instruction bytes at the interrupted rip —
                 // offline match against kernel.efi's .text identifies
                 // the executing function without needing symbols.
@@ -16140,11 +16172,48 @@ pub fn sys_mmap(addr: u64, len: u64, prot: u64, flags: u64, fd: u64, off: u64) -
                     // sweep — corruption absent now but appearing at
                     // fault time is written in the runtime window.
                     // Circular: once full, the oldest slots overwrite.
+                    // Rotating write-watchpoint trap: every observed
+                    // corruption lands at page+0xcc0 of a fresh fill.
+                    // Arm dr0-dr3 on the four freshest fills' +0xcc0
+                    // qwords — the #DB handler (cpu.rs) prints the full
+                    // crime scene only when the written value is
+                    // tasks-table-shaped, so fill rewrites stay silent.
+                    {
+                        static mut DR_TGT: [u64; 4] = [0; 4];
+                        static mut DR_ROT: usize = 0;
+                        let lin = crate::mm::pmap(pa) + 0xcc0;
+                        // SAFETY: single CPU under the BKL here; the
+                        // DRs are per-cpu and nothing else arms them.
+                        unsafe {
+                            let r = *core::ptr::addr_of!(DR_ROT);
+                            *core::ptr::addr_of_mut!(DR_TGT[r]) = lin;
+                            *core::ptr::addr_of_mut!(DR_ROT) = (r + 1) & 3;
+                            let t0 = *core::ptr::addr_of!(DR_TGT[0]);
+                            let t1 = *core::ptr::addr_of!(DR_TGT[1]);
+                            let t2 = *core::ptr::addr_of!(DR_TGT[2]);
+                            let t3 = *core::ptr::addr_of!(DR_TGT[3]);
+                            core::arch::asm!("mov dr0, {}", in(reg) t0);
+                            core::arch::asm!("mov dr1, {}", in(reg) t1);
+                            core::arch::asm!("mov dr2, {}", in(reg) t2);
+                            core::arch::asm!("mov dr3, {}", in(reg) t3);
+                            // L0-3 | RWn=01(write) LENn=10(8 bytes) per slot
+                            core::arch::asm!("mov dr7, {}", in(reg) 0x9999_000Fu64);
+                        }
+                    }
                     let rn = MUTREG_N.load(core::sync::atomic::Ordering::Relaxed);
                     // SAFETY: single-writer under the BKL; the scan
                     // tolerates a torn entry (pa==0 or stale) — reads
                     // are always of real frames via physmap.
-                    unsafe { MUTREG[rn % 4096] = (pa, pva, t.pml4, legit, 0) };
+                    unsafe {
+                        MUTREG[rn % 4096] = (
+                            pa,
+                            pva,
+                            t.pml4,
+                            legit,
+                            0,
+                            crate::apic::TICKS.load(core::sync::atomic::Ordering::Relaxed) as u64,
+                        )
+                    };
                     MUTREG_N.store(rn + 1, core::sync::atomic::Ordering::Relaxed);
                     if rn == 0 || rn == 2047 || rn == 4095 || rn == 8191 {
                         crate::log::printk(format_args!(
@@ -82100,11 +82169,27 @@ fn kstack_alloc() -> u64 {
     let ks = kalloc::kmalloc(KSTACK_SIZE) as u64;
     if ks != 0 {
         unsafe { *core::ptr::addr_of_mut!(KSTACK_LIVE) += 1 };
+        // Corruption-hunt: victim frames cluster at page index 11 of
+        // order-4 blocks — exactly kstack geometry. Log the physical
+        // block frames so victim frames can be correlated against
+        // kstack allocations/frees offline.
+        let pa = crate::mm::unpmap(ks);
+        crate::log::printk(format_args!(
+            "rustux: kstack: alloc ks={:#x} pa={:#x}\n",
+            ks, pa
+        ));
+        crate::log::drain_task();
     }
     ks
 }
 
 fn kstack_kfree(ks: u64) {
+    let pa = crate::mm::unpmap(ks);
+    crate::log::printk(format_args!(
+        "rustux: kstack: free ks={:#x} pa={:#x}\n",
+        ks, pa
+    ));
+    crate::log::drain_task();
     unsafe {
         *core::ptr::addr_of_mut!(KSTACK_LIVE) =
             core::ptr::addr_of!(KSTACK_LIVE).read().saturating_sub(1);
