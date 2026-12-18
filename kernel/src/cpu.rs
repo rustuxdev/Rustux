@@ -1061,6 +1061,10 @@ extern "C" fn sched_dispatch() -> ! {
 extern "win64" fn sched_tick_frame(f: &mut crate::user::UCtx) -> *const crate::user::UCtx {
     crate::surgeon::irq_enter();
     crate::apic::timer_tick();
+    // Corruption-hunt post-fill mutation sweep (forensic, temporary):
+    // re-scans mmap-filled frames for tasks-table qwords appearing
+    // after the fill window. f.rip is the interrupted context.
+    crate::user::mutscan_tick(f.rip);
     // IRQ context must never spin on the BKL: a contended tick skips
     // scheduling and defers via NEED_RESCHED; the periodic tick
     // retries it. A switch inside tick drops the lock at the resume

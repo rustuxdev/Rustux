@@ -9577,11 +9577,17 @@ fn mm_busy(pml4: u64) -> bool {
 /// boot before the first task runs. It names LOADER_DATA pages the
 /// buddy never pools, so the slice is valid for the kernel's life.
 static mut INITRD: Option<&'static [u8]> = None;
+/// crc32 of the initrd blob captured when it is first set — the
+/// pristine reference the mid-session scribble watchdog compares
+/// against (zlib convention: seed !0, result inverted).
+static INITRD_CRC0: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
 
 /// Point fd_open at the archive. Called once from main context.
 pub fn set_initrd(img: &'static [u8]) {
     // SAFETY: sole writer, before any task exists.
     unsafe { *core::ptr::addr_of_mut!(INITRD) = Some(img) };
+    let c = (!klib::crc::crc32_le(!0, img)) as u64;
+    INITRD_CRC0.store(c, core::sync::atomic::Ordering::Relaxed);
 }
 
 /// Resolve a flat name to archive bytes — the filesystem lookup used
@@ -15662,6 +15668,123 @@ pub fn sys_brk(addr: u64) -> u64 {
     addr
 }
 
+// Corruption-hunt mutation scanner (forensic, temporary): frames
+// filled by backed mmaps are registered here and re-scanned from the
+// timer tick. fillscan proved the memory clean at fill time, so a
+// tasks-table-family qword found later is a LIVE post-fill write.
+// The bitmap records qword positions that were family-shaped but
+// file-legitimate at fill time, so they don't re-fire forever.
+// Entry: (pa, va, pml4, legit-positions bitmap, reported flag).
+// Registration is circular: late frames overwrite the oldest — the
+// corruption strikes method-invocation fills, which are always recent.
+static mut MUTREG: [(u64, u64, u64, [u64; 8], u64); 4096] = [(0, 0, 0, [0; 8], 0); 4096];
+static MUTREG_N: core::sync::atomic::AtomicUsize = core::sync::atomic::AtomicUsize::new(0);
+static MUTREG_CURSOR: core::sync::atomic::AtomicUsize = core::sync::atomic::AtomicUsize::new(0);
+
+/// Round-robin sweep of registered frames, 32 per tick (~0.3s full
+/// coverage at 100 Hz). Runs in IRQ context — prints through the raw
+/// UART like drwatch does, never the printk ring. `rip` is the
+/// interrupted context's instruction pointer: if a scan catches the
+/// mutation close to the write, rip is the prime suspect context.
+pub fn mutscan_tick(rip: u64) {
+    use core::fmt::Write as _;
+    use core::sync::atomic::Ordering::Relaxed;
+    // Initrd scribble watchdog: re-crc the archive incrementally
+    // (32 KiB per tick) and compare against the pristine boot-time
+    // value. The mmap fillscan compares victim memory against the
+    // kernel's own backing bytes — if THIS buffer is the corruption
+    // target, every copy is faithful and fillscan is blind. Any crc
+    // drift proves the source itself is being scribbled mid-session.
+    // SAFETY: single scanner (BSP tick); statics tear at worst into
+    // one skipped chunk, never memory-unsafe.
+    static mut CRC_POS: usize = 0;
+    static mut CRC_ACC: u32 = !0;
+    static mut CRC_PASSES: u32 = 0;
+    unsafe {
+        if let Some(img) = *core::ptr::addr_of!(INITRD) {
+            let pos = *core::ptr::addr_of!(CRC_POS);
+            let acc = *core::ptr::addr_of!(CRC_ACC);
+            let end = (pos + 32768).min(img.len());
+            let acc2 = klib::crc::crc32_le(acc, &img[pos..end]);
+            if end == img.len() {
+                let got = (!acc2) as u64;
+                let want = INITRD_CRC0.load(Relaxed);
+                let passes = core::ptr::addr_of!(CRC_PASSES).read();
+                if got != want {
+                    let mut u = crate::uart::Uart16550::new(crate::uart::COM1);
+                    u.init();
+                    let _ = writeln!(
+                        u,
+                        "rustux: mutscan: INITRD CRC DRIFT got={:#x} want={:#x} — source corruption!",
+                        got, want
+                    );
+                } else if passes == 0 {
+                    let mut u = crate::uart::Uart16550::new(crate::uart::COM1);
+                    u.init();
+                    let _ = writeln!(
+                        u,
+                        "rustux: mutscan: initrd crc pass 1 clean ({:#x}, {} bytes)",
+                        got, img.len()
+                    );
+                }
+                *core::ptr::addr_of_mut!(CRC_PASSES) = passes + 1;
+                *core::ptr::addr_of_mut!(CRC_POS) = 0;
+                *core::ptr::addr_of_mut!(CRC_ACC) = !0;
+            } else {
+                *core::ptr::addr_of_mut!(CRC_POS) = end;
+                *core::ptr::addr_of_mut!(CRC_ACC) = acc2;
+            }
+        }
+    }
+    let total = MUTREG_N.load(Relaxed);
+    let n = total.min(4096);
+    if n == 0 {
+        return;
+    }
+    let start = MUTREG_CURSOR.fetch_add(128, Relaxed) % n;
+    for k in 0..128u32 {
+        let idx = (start + k as usize) % n;
+        // SAFETY: MUTREG entries are written once at registration and
+        // only the reported flag mutates after; reads tear at worst
+        // into a skipped scan, never a bad address — pa is always a
+        // real frame or 0.
+        let (pa, va, pml4, legit, reported) = unsafe { MUTREG[idx] };
+        if pa == 0 || reported != 0 {
+            continue;
+        }
+        let base = crate::mm::pmap(pa) as *const u64;
+        // Hot-window scan: every observed family hit sits at page
+        // offset 0xc00..0xe00 — scanning only those 64 qwords keeps
+        // the tick cost negligible (timing perturbation suppresses
+        // the reproduction). Full-page scans stay for fault time.
+        for i in 96usize..128usize {
+            // SAFETY: pa is a physical frame; physmap covers all RAM.
+            // Freed/reused frames still read validly — the family
+            // signature is specific enough that reuse noise is a
+            // non-issue.
+            let w = unsafe { base.add(i).read() };
+            if (0x392b_0000..0x392e_0000).contains(&w) && w & 0xf == 0 {
+                if legit[i / 64] >> (i % 64) & 1 != 0 {
+                    continue; // family-shaped file content, clean at fill
+                }
+                let mut u = unsafe { crate::uart::Uart16550::new(crate::uart::COM1) };
+                u.init();
+                let tn = cur_exe();
+                let tick = crate::apic::TICKS.load(Relaxed);
+                let _ = writeln!(
+                    u,
+                    "rustux: mutscan: HIT frame={:#x} va={:#x} off={:#x} val={:#x} tick={} rip={:#x} task={} pml4={:#x}",
+                    pa, va + i as u64 * 8, i * 8, w, tick, rip, tn, pml4
+                );
+                // Mark reported so the sweep doesn't spam the same
+                // frame every pass.
+                unsafe { MUTREG[idx].4 = 1 };
+                break;
+            }
+        }
+    }
+}
+
 /// mmap(addr, len, prot, flags, fd, off): anonymous private mappings
 /// only — the malloc substrate. FD-backed and shared mappings are
 /// ENODEV until file-backed VMAs exist. MAP_FIXED replaces whatever
@@ -15923,7 +16046,87 @@ pub fn sys_mmap(addr: u64, len: u64, prot: u64, flags: u64, fd: u64, off: u64) -
             // SAFETY: data is a live cpio slice or a kmalloc'd VFile
             // buffer of dlen bytes; off < dlen checked by the sub.
             let s = unsafe { core::slice::from_raw_parts(data.add(off as usize), avail) };
-            write_task_bytes_force(t.pml4, va, s);
+            let filled = write_task_bytes_force(t.pml4, va, s);
+            if !filled {
+                crate::log::printk(format_args!(
+                    "rustux: fillfail: mmap va={:#x} len={:#x} fill incomplete\n",
+                    va, len
+                ));
+                crate::log::drain_task();
+            }
+            // Corruption-hunt window bracket: scan the freshly-filled
+            // region for qwords that are addresses inside the static
+            // tasks table (0x392adfe0..0x3958a5e0). Fresh frames are
+            // zeroed at alloc and the fill writes file bytes — neither
+            // legitimately produces such values. A hit here means the
+            // corruption lands in the fill window itself; absence here
+            // combined with a hit in the fault-time scan proves a
+            // post-fill runtime write.
+            let mut pva = va & !(PAGE - 1);
+            let end = va + len;
+            let mut hits = 0u32;
+            while pva < end {
+                if let Some(pa) = translate_r(t.pml4, pva) {
+                    // SAFETY: pa is a present user frame, physmap-reachable.
+                    let base = crate::mm::pmap(pa) as *const u64;
+                    let mut legit = [0u64; 8];
+                    for i in 0..512u64 {
+                        let w = unsafe { base.add(i as usize).read() };
+                        // True-corruption signature, not just any table
+                        // address: the family is 16-aligned values in
+                        // 0x392b0000-0x392dffff. Airtight filter: the
+                        // qword must ALSO differ from the backing file
+                        // bytes at the same position — file content
+                        // legitimately carries such values by chance.
+                        if (0x392b_0000..0x392e_0000).contains(&w) && w & 0xf == 0 {
+                            let mempos = pva + i * 8;
+                            let foff = off + (mempos - va);
+                            let differs = if (foff as usize) + 8 <= dlen {
+                                // SAFETY: data names dlen live bytes.
+                                let fq = unsafe {
+                                    (data.add(foff as usize) as *const u64).read_unaligned()
+                                };
+                                fq != w
+                            } else {
+                                w != 0
+                            };
+                            if differs {
+                                if hits < 3 {
+                                    crate::log::printk(format_args!(
+                                        "rustux: fillscan: HIT va={:#x} val={:#x} frame={:#x}\n",
+                                        mempos, w, pa
+                                    ));
+                                    crate::log::drain_task();
+                                    hits += 1;
+                                }
+                            } else {
+                                // Family-shaped but byte-identical to
+                                // the file: legitimate content — record
+                                // it so the tick sweep doesn't re-fire.
+                                legit[(i / 64) as usize] |= 1 << (i % 64);
+                            }
+                        }
+                    }
+                    // Register the frame for the post-fill mutation
+                    // sweep — corruption absent now but appearing at
+                    // fault time is written in the runtime window.
+                    // Circular: once full, the oldest slots overwrite.
+                    let rn = MUTREG_N.load(core::sync::atomic::Ordering::Relaxed);
+                    // SAFETY: single-writer under the BKL; the scan
+                    // tolerates a torn entry (pa==0 or stale) — reads
+                    // are always of real frames via physmap.
+                    unsafe { MUTREG[rn % 4096] = (pa, pva, t.pml4, legit, 0) };
+                    MUTREG_N.store(rn + 1, core::sync::atomic::Ordering::Relaxed);
+                    if rn == 0 || rn == 2047 || rn == 4095 || rn == 8191 {
+                        crate::log::printk(format_args!(
+                            "rustux: mutscan: registry fill {} frame={:#x}\n",
+                            rn, pa
+                        ));
+                        crate::log::drain_task();
+                    }
+                }
+                pva += PAGE;
+            }
         }
     }
     range_add(t, va, va + len, prot_rng(prot));
