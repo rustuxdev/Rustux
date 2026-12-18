@@ -9315,6 +9315,197 @@ pub fn leakprobe_objs() -> (u64, u64, u64, u64, u64, u64, u64, u64) {
 /// frames are freed before their PTEs are cleared, so a concurrent
 /// walker or FOLL_FORCE-style observer reaches freed-then-
 /// reallocated frames (run-464 audit). Keyed by pml4, not task —
+/// Corruption-hunt probe: raw addresses and byte sizes of the big
+/// static object tables — compared against the stray physical-address
+/// qwords found overwriting user library memory (0x392b????-0x392d????,
+/// inside the kernel image's .data extent if image base is the gap
+/// start). Names printed in fixed order: tasks, pipes, vfiles,
+/// shmsegs, tcpsocks, aioctxs, iops, mm_busy.
+pub fn task_layout_probe() -> [(&'static str, usize); 165] {
+    [
+        ("pml4", core::mem::offset_of!(Task, pml4)),
+        ("entry", core::mem::offset_of!(Task, entry)),
+        ("stack_top", core::mem::offset_of!(Task, stack_top)),
+        ("kstack_base", core::mem::offset_of!(Task, kstack_base)),
+        ("kstack_top", core::mem::offset_of!(Task, kstack_top)),
+        ("cpu_mask", core::mem::offset_of!(Task, cpu_mask)),
+        ("home_cpu", core::mem::offset_of!(Task, home_cpu)),
+        ("on_runq", core::mem::offset_of!(Task, on_runq)),
+        ("sched_policy", core::mem::offset_of!(Task, sched_policy)),
+        ("sched_flags", core::mem::offset_of!(Task, sched_flags)),
+        ("dl_runtime", core::mem::offset_of!(Task, dl_runtime)),
+        ("dl_deadline", core::mem::offset_of!(Task, dl_deadline)),
+        ("dl_period", core::mem::offset_of!(Task, dl_period)),
+        ("dl_bw", core::mem::offset_of!(Task, dl_bw)),
+        ("dl_admitted", core::mem::offset_of!(Task, dl_admitted)),
+        ("dl_abs_deadline", core::mem::offset_of!(Task, dl_abs_deadline)),
+        ("dl_runtime_left", core::mem::offset_of!(Task, dl_runtime_left)),
+        ("dl_throttled", core::mem::offset_of!(Task, dl_throttled)),
+        ("dl_replenish_at", core::mem::offset_of!(Task, dl_replenish_at)),
+        ("dl_blocked_seen", core::mem::offset_of!(Task, dl_blocked_seen)),
+        ("dl_parked", core::mem::offset_of!(Task, dl_parked)),
+        ("dl_last_ns", core::mem::offset_of!(Task, dl_last_ns)),
+        ("ranges", core::mem::offset_of!(Task, ranges)),
+        ("nranges", core::mem::offset_of!(Task, nranges)),
+        ("brk_base", core::mem::offset_of!(Task, brk_base)),
+        ("brk_cur", core::mem::offset_of!(Task, brk_cur)),
+        ("shms", core::mem::offset_of!(Task, shms)),
+        ("nshms", core::mem::offset_of!(Task, nshms)),
+        ("llayers", core::mem::offset_of!(Task, llayers)),
+        ("nll", core::mem::offset_of!(Task, nll)),
+        ("fdi", core::mem::offset_of!(Task, fdi)),
+        ("sigh", core::mem::offset_of!(Task, sigh)),
+        ("fsi", core::mem::offset_of!(Task, fsi)),
+        ("utsi", core::mem::offset_of!(Task, utsi)),
+        ("ipci", core::mem::offset_of!(Task, ipci)),
+        ("netni", core::mem::offset_of!(Task, netni)),
+        ("mnti", core::mem::offset_of!(Task, mnti)),
+        ("pidni", core::mem::offset_of!(Task, pidni)),
+        ("pidcni", core::mem::offset_of!(Task, pidcni)),
+        ("userni", core::mem::offset_of!(Task, userni)),
+        ("cgi", core::mem::offset_of!(Task, cgi)),
+        ("cg", core::mem::offset_of!(Task, cg)),
+        ("vpid", core::mem::offset_of!(Task, vpid)),
+        ("vppid", core::mem::offset_of!(Task, vppid)),
+        ("pidns_pending", core::mem::offset_of!(Task, pidns_pending)),
+        ("tgid", core::mem::offset_of!(Task, tgid)),
+        ("ctx", core::mem::offset_of!(Task, ctx)),
+        ("state", core::mem::offset_of!(Task, state)),
+        ("pid", core::mem::offset_of!(Task, pid)),
+        ("ppid", core::mem::offset_of!(Task, ppid)),
+        ("exit_status", core::mem::offset_of!(Task, exit_status)),
+        ("wait_on", core::mem::offset_of!(Task, wait_on)),
+        ("wait_ptr", core::mem::offset_of!(Task, wait_ptr)),
+        ("wait_len", core::mem::offset_of!(Task, wait_len)),
+        ("wait_ptr2", core::mem::offset_of!(Task, wait_ptr2)),
+        ("wait_ptr3", core::mem::offset_of!(Task, wait_ptr3)),
+        ("wait_lock", core::mem::offset_of!(Task, wait_lock)),
+        ("psel_mask", core::mem::offset_of!(Task, psel_mask)),
+        ("wait_tv", core::mem::offset_of!(Task, wait_tv)),
+        ("wait_tv_dl", core::mem::offset_of!(Task, wait_tv_dl)),
+        ("wait_tv_ns", core::mem::offset_of!(Task, wait_tv_ns)),
+        ("wait_tv32", core::mem::offset_of!(Task, wait_tv32)),
+        ("frame_mask", core::mem::offset_of!(Task, frame_mask)),
+        ("sig_sp", core::mem::offset_of!(Task, sig_sp)),
+        ("sig_size", core::mem::offset_of!(Task, sig_size)),
+        ("sig_sflags", core::mem::offset_of!(Task, sig_sflags)),
+        ("uid", core::mem::offset_of!(Task, uid)),
+        ("ruid", core::mem::offset_of!(Task, ruid)),
+        ("suid", core::mem::offset_of!(Task, suid)),
+        ("cap_prm", core::mem::offset_of!(Task, cap_prm)),
+        ("cap_eff", core::mem::offset_of!(Task, cap_eff)),
+        ("egid", core::mem::offset_of!(Task, egid)),
+        ("rgid", core::mem::offset_of!(Task, rgid)),
+        ("sgid", core::mem::offset_of!(Task, sgid)),
+        ("groups", core::mem::offset_of!(Task, groups)),
+        ("ngroups", core::mem::offset_of!(Task, ngroups)),
+        ("wait_deadline", core::mem::offset_of!(Task, wait_deadline)),
+        ("wait_rt", core::mem::offset_of!(Task, wait_rt)),
+        ("restart_nr", core::mem::offset_of!(Task, restart_nr)),
+        ("restart_asite", core::mem::offset_of!(Task, restart_asite)),
+        ("restart_seq", core::mem::offset_of!(Task, restart_seq)),
+        ("restart_arm_tick", core::mem::offset_of!(Task, restart_arm_tick)),
+        ("restart_at", core::mem::offset_of!(Task, restart_at)),
+        ("restart_rt", core::mem::offset_of!(Task, restart_rt)),
+        ("restart_rip", core::mem::offset_of!(Task, restart_rip)),
+        ("restart_knr", core::mem::offset_of!(Task, restart_knr)),
+        ("restart_kseq", core::mem::offset_of!(Task, restart_kseq)),
+        ("pending", core::mem::offset_of!(Task, pending)),
+        ("pend_src", core::mem::offset_of!(Task, pend_src)),
+        ("sigmask", core::mem::offset_of!(Task, sigmask)),
+        ("name", core::mem::offset_of!(Task, name)),
+        ("exe", core::mem::offset_of!(Task, exe)),
+        ("exe_len", core::mem::offset_of!(Task, exe_len)),
+        ("fs_base", core::mem::offset_of!(Task, fs_base)),
+        ("rseq_va", core::mem::offset_of!(Task, rseq_va)),
+        ("clear_ctid", core::mem::offset_of!(Task, clear_ctid)),
+        ("robust_list", core::mem::offset_of!(Task, robust_list)),
+        ("robust_compat", core::mem::offset_of!(Task, robust_compat)),
+        ("pgid", core::mem::offset_of!(Task, pgid)),
+        ("sid", core::mem::offset_of!(Task, sid)),
+        ("did_exec", core::mem::offset_of!(Task, did_exec)),
+        ("pers", core::mem::offset_of!(Task, pers)),
+        ("persona", core::mem::offset_of!(Task, persona)),
+        ("session_ring", core::mem::offset_of!(Task, session_ring)),
+        ("reqkey_mode", core::mem::offset_of!(Task, reqkey_mode)),
+        ("nnp", core::mem::offset_of!(Task, nnp)),
+        ("cap_effective", core::mem::offset_of!(Task, cap_effective)),
+        ("cap_permitted", core::mem::offset_of!(Task, cap_permitted)),
+        ("cap_inheritable", core::mem::offset_of!(Task, cap_inheritable)),
+        ("cap_bounding", core::mem::offset_of!(Task, cap_bounding)),
+        ("cap_ambient", core::mem::offset_of!(Task, cap_ambient)),
+        ("securebits", core::mem::offset_of!(Task, securebits)),
+        ("pdeathsig", core::mem::offset_of!(Task, pdeathsig)),
+        ("child_subreaper", core::mem::offset_of!(Task, child_subreaper)),
+        ("seccomp", core::mem::offset_of!(Task, seccomp)),
+        ("filtmask", core::mem::offset_of!(Task, filtmask)),
+        ("is_compat", core::mem::offset_of!(Task, is_compat)),
+        ("gs_base", core::mem::offset_of!(Task, gs_base)),
+        ("tls", core::mem::offset_of!(Task, tls)),
+        ("tls_raw", core::mem::offset_of!(Task, tls_raw)),
+        ("gs_sel", core::mem::offset_of!(Task, gs_sel)),
+        ("ds_sel", core::mem::offset_of!(Task, ds_sel)),
+        ("es_sel", core::mem::offset_of!(Task, es_sel)),
+        ("nth", core::mem::offset_of!(Task, nth)),
+        ("nth_fd", core::mem::offset_of!(Task, nth_fd)),
+        ("nth_dirpat", core::mem::offset_of!(Task, nth_dirpat)),
+        ("heap_blk", core::mem::offset_of!(Task, heap_blk)),
+        ("heap_bump", core::mem::offset_of!(Task, heap_bump)),
+        ("heap_commit", core::mem::offset_of!(Task, heap_commit)),
+        ("nt_alloc", core::mem::offset_of!(Task, nt_alloc)),
+        ("tls_tmpl_va", core::mem::offset_of!(Task, tls_tmpl_va)),
+        ("tls_tmpl_sz", core::mem::offset_of!(Task, tls_tmpl_sz)),
+        ("thr_exit_va", core::mem::offset_of!(Task, thr_exit_va)),
+        ("thr_entry_va", core::mem::offset_of!(Task, thr_entry_va)),
+        ("nt_stub", core::mem::offset_of!(Task, nt_stub)),
+        ("stop_sig", core::mem::offset_of!(Task, stop_sig)),
+        ("cont_report", core::mem::offset_of!(Task, cont_report)),
+        ("tracer", core::mem::offset_of!(Task, tracer)),
+        ("rppid", core::mem::offset_of!(Task, rppid)),
+        ("ptr_sys", core::mem::offset_of!(Task, ptr_sys)),
+        ("sys_ph", core::mem::offset_of!(Task, sys_ph)),
+        ("inject", core::mem::offset_of!(Task, inject)),
+        ("si_signo", core::mem::offset_of!(Task, si_signo)),
+        ("ldt", core::mem::offset_of!(Task, ldt)),
+        ("ldt_n", core::mem::offset_of!(Task, ldt_n)),
+        ("si_code", core::mem::offset_of!(Task, si_code)),
+        ("si_addr", core::mem::offset_of!(Task, si_addr)),
+        ("ptr_opts", core::mem::offset_of!(Task, ptr_opts)),
+        ("ptr_eventmsg", core::mem::offset_of!(Task, ptr_eventmsg)),
+        ("ptr_pend_event", core::mem::offset_of!(Task, ptr_pend_event)),
+        ("ptr_pend_msg", core::mem::offset_of!(Task, ptr_pend_msg)),
+        ("ptr_stop_event", core::mem::offset_of!(Task, ptr_stop_event)),
+        ("ptr_exit_deferred", core::mem::offset_of!(Task, ptr_exit_deferred)),
+        ("ptr_seized", core::mem::offset_of!(Task, ptr_seized)),
+        ("orig_rax", core::mem::offset_of!(Task, orig_rax)),
+        ("start_ticks", core::mem::offset_of!(Task, start_ticks)),
+        ("utime", core::mem::offset_of!(Task, utime)),
+        ("stime", core::mem::offset_of!(Task, stime)),
+        ("pfaults", core::mem::offset_of!(Task, pfaults)),
+        ("nswitch", core::mem::offset_of!(Task, nswitch)),
+        ("kf_sp", core::mem::offset_of!(Task, kf_sp)),
+        ("itimers", core::mem::offset_of!(Task, itimers)),
+        ("cmdline", core::mem::offset_of!(Task, cmdline)),
+        ("cmdline_len", core::mem::offset_of!(Task, cmdline_len)),
+        ("fx", core::mem::offset_of!(Task, fx)),
+    ]
+}
+
+pub fn statics_probe() -> [(u64, usize); 8] {
+    unsafe {
+        [
+            (core::ptr::addr_of!(TASKS) as u64, core::mem::size_of_val(&*core::ptr::addr_of!(TASKS))),
+            (core::ptr::addr_of!(PIPES) as u64, core::mem::size_of_val(&*core::ptr::addr_of!(PIPES))),
+            (core::ptr::addr_of!(VFILES) as u64, core::mem::size_of_val(&*core::ptr::addr_of!(VFILES))),
+            (core::ptr::addr_of!(SHMSEGS) as u64, core::mem::size_of_val(&*core::ptr::addr_of!(SHMSEGS))),
+            (core::ptr::addr_of!(TCPSOCKS) as u64, core::mem::size_of_val(&*core::ptr::addr_of!(TCPSOCKS))),
+            (core::ptr::addr_of!(AIOCTXS) as u64, core::mem::size_of_val(&*core::ptr::addr_of!(AIOCTXS))),
+            (core::ptr::addr_of!(IOPS) as u64, core::mem::size_of_val(&*core::ptr::addr_of!(IOPS))),
+            (core::ptr::addr_of!(MM_BUSY) as u64, core::mem::size_of_val(&*core::ptr::addr_of!(MM_BUSY))),
+        ]
+    }
+}
+
 /// CLONE_VM zombie siblings share the mm and a per-task flag would
 /// miss mrelease/reap walks initiated through a sibling's pid.
 /// Entries are (pml4, walker pid): the pid of the task whose frame
@@ -9477,6 +9668,197 @@ pub(crate) fn cur_exe() -> &'static str {
             None => "?",
         }
     }
+}
+
+/// Diagnostic-only fault forensics: dump the faulting task's register
+/// context plus memory windows at rip/rsp through the task's own pml4.
+/// Every read goes through translate_r, so unmapped regions print as
+/// '--'. Built for the apt-method crash hunt — not a permanent feature.
+pub fn fault_forensics(ctx: &UCtx) {
+    let i = unsafe { (*core::ptr::addr_of!(CUR_I))[cpu::cpu_slot()] };
+    let tasks = unsafe { &*core::ptr::addr_of!(TASKS) };
+    let Some(t) = tasks.get(i).and_then(|t| t.as_ref()) else {
+        crate::log::printk(format_args!("rustux: fforen: no current task\n"));
+        crate::log::drain_task();
+        return;
+    };
+    let pml4 = t.pml4;
+    crate::log::printk(format_args!(
+        "rustux: fforen: rax={:#x} rbx={:#x} rcx={:#x} rdx={:#x} rsi={:#x} rdi={:#x} rbp={:#x} rsp={:#x}\n",
+        ctx.rax, ctx.rbx, ctx.rcx, ctx.rdx, ctx.rsi, ctx.rdi, ctx.rbp, ctx.rsp
+    ));
+    crate::log::printk(format_args!(
+        "rustux: fforen: r8={:#x} r9={:#x} r10={:#x} r11={:#x} r12={:#x} r13={:#x} r14={:#x} r15={:#x}\n",
+        ctx.r8, ctx.r9, ctx.r10, ctx.r11, ctx.r12, ctx.r13, ctx.r14, ctx.r15
+    ));
+    crate::log::drain_task();
+    // instruction bytes around rip
+    let base = ctx.rip.saturating_sub(16);
+    let mut buf = [0u8; 48];
+    let mut line = [0u8; 200];
+    let mut pos = 0usize;
+    pos += fmt_str(&mut line[pos..], "rustux: fforen: rip-16: ");
+    for (k, slot) in buf.iter_mut().enumerate() {
+        let mut one = [0u8; 1];
+        if read_task_bytes(pml4, base + k as u64, &mut one) {
+            *slot = one[0];
+            pos += fmt_hex8(&mut line[pos..], one[0]);
+        } else {
+            pos += fmt_str(&mut line[pos..], "--");
+        }
+        if k % 8 == 7 {
+            pos += fmt_str(&mut line[pos..], "  ");
+        } else {
+            pos += fmt_str(&mut line[pos..], " ");
+        }
+        if k == 47 {
+            break;
+        }
+    }
+    pos += fmt_str(&mut line[pos..], "\n");
+    emit(&line[..pos]);
+    // stack qwords rsp..rsp+128 — return addresses tell where the wild
+    // control flow came from
+    for row in 0..4 {
+        let mut pos = 0usize;
+        pos += fmt_str(&mut line[pos..], "rustux: fforen: rsp+");
+        pos += fmt_hex16(&mut line[pos..], (row * 32) as u64);
+        pos += fmt_str(&mut line[pos..], ": ");
+        for q in 0..4 {
+            let mut qb = [0u8; 8];
+            let va = ctx.rsp + (row * 32 + q * 8) as u64;
+            if read_task_bytes(pml4, va, &mut qb) {
+                let v = u64::from_le_bytes(qb);
+                pos += fmt_hex16(&mut line[pos..], v);
+            } else {
+                pos += fmt_str(&mut line[pos..], "----------------");
+            }
+            pos += fmt_str(&mut line[pos..], " ");
+        }
+        pos += fmt_str(&mut line[pos..], "\n");
+        emit(&line[..pos]);
+    }
+    // data qwords at rdx and rdi — the reloc cursor / structure
+    // pointers in the ld.so crashes; wholesale content view of the
+    // memory the faulting instruction was consuming.
+    for (tag, base_va) in [("rdx", ctx.rdx), ("rdi", ctx.rdi)] {
+        let base = (base_va & !7u64).saturating_sub(0x60);
+        for row in 0..8 {
+            let mut pos = 0usize;
+            pos += fmt_str(&mut line[pos..], "rustux: fforen: ");
+            pos += fmt_str(&mut line[pos..], tag);
+            pos += fmt_str(&mut line[pos..], "+");
+            pos += fmt_hex16(&mut line[pos..], (row * 32) as u64);
+            pos += fmt_str(&mut line[pos..], ": ");
+            for q in 0..4 {
+                let mut qb = [0u8; 8];
+                let va = base + (row * 32 + q * 8) as u64;
+                if read_task_bytes(pml4, va, &mut qb) {
+                    let v = u64::from_le_bytes(qb);
+                    pos += fmt_hex16(&mut line[pos..], v);
+                } else {
+                    pos += fmt_str(&mut line[pos..], "----------------");
+                }
+                pos += fmt_str(&mut line[pos..], " ");
+            }
+            pos += fmt_str(&mut line[pos..], "\n");
+            emit(&line[..pos]);
+        }
+    }
+    // Corruption-value scan: file-backed memory in the mmap arena and
+    // the binary image should never contain qwords in the physical
+    // pool range 0x3800_0000..0x4000_0000 (1GB guests). Count and
+    // exemplar-report any — each is a stray physaddr-shaped qword.
+    for (tag, lo, hi) in [
+        ("arena", 0x6000_0000_0000u64, 0x6000_0040_0000u64),
+        ("image", 0x5555_0000_0000u64, 0x5555_0000_8000u64),
+    ] {
+        let mut found = 0u32;
+        let mut va = lo;
+        while va < hi && found < 6 {
+            let mut qb = [0u8; 8];
+            if read_task_bytes(pml4, va, &mut qb) {
+                let v = u64::from_le_bytes(qb);
+                if (0x392b_0000..0x392e_0000).contains(&v) {
+                    // FAMILY hit — the true corruption signature. Print
+                    // the victim page's own physical frame: inside the
+                    // tasks-table extent (0x392adfe0..0x3958a5e0) means
+                    // frame aliasing with the kernel image; anywhere else
+                    // means a stray data write into unrelated memory.
+                    let vf = translate_r(pml4, va).unwrap_or(0);
+                    crate::log::printk(format_args!(
+                        "rustux: fforen: physval-scan {} FAMILY va={:#x} val={:#x} victimframe={:#x}\n",
+                        tag, va, v, vf
+                    ));
+                    crate::log::drain_task();
+                    // Dereference: what lives at the pointed-to physical
+                    // memory? first 4 qwords identify the structure.
+                    let plin = crate::mm::pmap(v & !0xfff);
+                    for row in 0..4u64 {
+                        let mut idline = [0u8; 200];
+                        let mut pos = 0usize;
+                        pos += fmt_str(&mut idline[pos..], "rustux: fforen:   tgt+");
+                        pos += fmt_hex16(&mut idline[pos..], row * 32);
+                        pos += fmt_str(&mut idline[pos..], ": ");
+                        for q in 0..4u64 {
+                            // SAFETY: plin is physmap-aliased; reserved
+                            // memory is readable. Worst case garbage.
+                            let w = unsafe { ((plin + row * 32 + q * 8) as *const u64).read() };
+                            pos += fmt_hex16(&mut idline[pos..], w);
+                            pos += fmt_str(&mut idline[pos..], " ");
+                        }
+                        pos += fmt_str(&mut idline[pos..], "\n");
+                        emit(&idline[..pos]);
+                        crate::log::drain_task();
+                    }
+                    found += 1;
+                }
+            }
+            va += 8;
+        }
+        if found > 0 {
+            crate::log::printk(format_args!(
+                "rustux: fforen: physval-scan {} total-shown={}\n",
+                tag, found
+            ));
+        }
+        crate::log::drain_task();
+    }
+    crate::log::drain_task();
+}
+
+fn emit(bytes: &[u8]) {
+    if let Ok(s) = core::str::from_utf8(bytes) {
+        crate::log::printk(format_args!("{}", s));
+    }
+}
+
+fn fmt_str(out: &mut [u8], s: &str) -> usize {
+    let b = s.as_bytes();
+    let n = b.len().min(out.len());
+    out[..n].copy_from_slice(&b[..n]);
+    n
+}
+
+fn fmt_hex8(out: &mut [u8], v: u8) -> usize {
+    const H: &[u8; 16] = b"0123456789abcdef";
+    if out.len() < 2 {
+        return 0;
+    }
+    out[0] = H[(v >> 4) as usize];
+    out[1] = H[(v & 0xf) as usize];
+    2
+}
+
+fn fmt_hex16(out: &mut [u8], v: u64) -> usize {
+    const H: &[u8; 16] = b"0123456789abcdef";
+    if out.len() < 16 {
+        return 0;
+    }
+    for i in 0..16 {
+        out[i] = H[((v >> ((15 - i) * 4)) & 0xf) as usize];
+    }
+    16
 }
 
 /// Borrow the running task mutably — syscall-context accessor.
@@ -70699,6 +71081,30 @@ pub fn exec(img: &[u8], ctx: &mut UCtx, args: &ExecArgs, name: &[u8]) -> bool {
     if e.is32 && e.interp(img).is_some() {
         return false;
     }
+    // Crash-hunt drwatch: arm as early as the victim page exists —
+    // right after the main binary's map_loads, before the interp and
+    // stack windows — so a corrupting write in ANY post-copy window
+    // is caught. (Arming here catches the main-image page only.)
+    if name.windows(4).any(|w| w == b"dpkg") {
+        if let Some(pa) = translate_r(t.pml4, 0x555500008d18) {
+            let lin = crate::mm::pmap(pa);
+            // SAFETY: DR0/DR7 writes are always valid at CPL0.
+            unsafe {
+                core::arch::asm!("mov dr0, {}", in(reg) lin);
+                core::arch::asm!("mov dr7, {}", in(reg) 0x90003u64);
+            }
+            {
+                use core::fmt::Write;
+                let mut u = unsafe { crate::uart::Uart16550::new(crate::uart::COM1) };
+                u.init();
+                let _ = writeln!(
+                    u,
+                    "rustux: drwatch: early-arm lin={:#x} pa={:#x} pid={}",
+                    lin, pa, t.pid
+                );
+            }
+        }
+    }
     let Some((entry, at_base)) = interp_load(t, &e, img) else {
         return false;
     };
@@ -70710,6 +71116,37 @@ pub fn exec(img: &[u8], ctx: &mut UCtx, args: &ExecArgs, name: &[u8]) -> bool {
         return false;
     };
     t.entry = entry;
+    // Crash-hunt DR watchpoint (forensic, temporary): dpkg's text is
+    // corrupted at LOAD_BIAS+0x8d18 by an aligned qword write of a
+    // physical-address-looking value. Arm DR0 on the physmap linear
+    // address of that exact qword whenever the executing image is big
+    // enough to have that page — every kernel copyout writes through
+    // the physmap, so the corrupting write must pass this point.
+    // DR7: L0+G0 enable, RW0=01 (writes), LEN0=10 (8 bytes).
+    if name.windows(4).any(|w| w == b"dpkg") {
+        if let Some(pa) = translate_r(t.pml4, 0x555500008d18) {
+            let lin = crate::mm::pmap(pa);
+            // SAFETY: DR0/DR7 writes are always valid at CPL0; smp is
+            // boot-serialised here and nothing else programs the DRs.
+            unsafe {
+                core::arch::asm!("mov dr0, {}", in(reg) lin);
+                core::arch::asm!("mov dr7, {}", in(reg) 0x90003u64);
+            }
+            {
+                use core::fmt::Write;
+                let mut u = unsafe { crate::uart::Uart16550::new(crate::uart::COM1) };
+                u.init();
+                let _ = writeln!(
+                    u,
+                    "rustux: drwatch: armed lin={:#x} pa={:#x} pid={} name={}",
+                    lin,
+                    pa,
+                    t.pid,
+                    core::str::from_utf8(name).unwrap_or("?")
+                );
+            }
+        }
+    }
     // The pml4 address is unchanged but its contents are entirely
     // new — the TLB still caches the OLD user translations and must
     // be flushed or user code could run on freed frames.

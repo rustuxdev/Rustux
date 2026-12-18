@@ -513,6 +513,58 @@ extern "win64" fn report_frame(f: &mut TrapFrame, regs: *mut SavedRegs) {
     if user_fault {
         crate::smp::bkl_lock();
     }
+    // Crash-hunt DR watchpoint: a kernel-mode #DB with DR6 bit0 set is
+    // the armed data-write watchpoint firing AFTER the corrupting write.
+    // f.rip is the instruction following the write — close enough to
+    // identify the writer. Log the crime scene and resume; the watched
+    // qword holds whatever was just written.
+    if f.vec == 1 && !user_fault {
+        let mut dr6: u64 = 0;
+        // SAFETY: reading dr6 is always valid at CPL0.
+        unsafe { core::arch::asm!("mov {}, dr6", out(reg) dr6) };
+        if dr6 & 1 != 0 {
+            let mut dr0: u64 = 0;
+            // SAFETY: reading dr0 is always valid at CPL0.
+            unsafe { core::arch::asm!("mov {}, dr0", out(reg) dr0) };
+            let val = unsafe { (dr0 as *const u64).read() };
+            let tn = crate::user::cur_exe();
+            let _ = writeln!(
+                u,
+                "rustux: drwatch: WRITE HIT rip={:#x} task={} dr0={:#x} val_now={:#x}",
+                f.rip, tn, dr0, val
+            );
+            // Instruction bytes at the writer: f.rip is the instruction
+            // AFTER the write (trap semantics) — capture a window behind
+            // and ahead for offline disassembly.
+            let base = f.rip.saturating_sub(16);
+            let _ = write!(u, "rustux: drwatch: ripbytes:");
+            for i in 0..48u64 {
+                let b = unsafe { ((base + i) as *const u8).read() };
+                let _ = write!(u, " {:02x}", b);
+            }
+            let _ = writeln!(u, "");
+            // Frame-pointer backtrace of the kernel writer — the
+            // interrupted rbp sits two slots below the trap frame.
+            let ir = f as *mut TrapFrame as *const u64;
+            let mut rbp = unsafe { *ir.sub(2) };
+            for n in 0..8 {
+                if rbp < 0x1000 || rbp & 7 != 0 {
+                    break;
+                }
+                let ret = unsafe { ((rbp + 8) as *const u64).read() };
+                let _ = write!(u, "rustux: drwatch: bt{}={:#x} ", n, ret);
+                rbp = unsafe { (rbp as *const u64).read() };
+            }
+            let _ = writeln!(u, "");
+            crate::log::printk(format_args!(
+                "rustux: drwatch: WRITE HIT rip={:#x} task={} dr0={:#x} val_now={:#x}",
+                f.rip, tn, dr0, val
+            ));
+            // SAFETY: clearing dr6 sticky bits is always valid at CPL0.
+            unsafe { core::arch::asm!("mov dr6, {}", in(reg) 0u64) };
+            return;
+        }
+    }
     match f.vec {
         // #UD boot proof: report and skip the 2-byte ud2 (kernel only).
         6 if !user_fault => {
@@ -595,6 +647,10 @@ extern "win64" fn report_frame(f: &mut TrapFrame, regs: *mut SavedRegs) {
                         rsp: f.rsp,
                         ss: f.ss,
                     };
+                    // Diagnostic fault forensics — crash-hunt
+                    // instrumentation: dump regs + memory windows.
+                    crate::user::fault_forensics(&ctx);
+                    crate::log::drain_task();
                     // Returns (handler, frame rsp, signo) on delivery
                     // or tears the task down internally on a
                     // default/ignored/failed disposition — the

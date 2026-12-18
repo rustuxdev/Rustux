@@ -597,6 +597,7 @@ impl Buddy {
     /// Allocate a contiguous 2^order-page block, splitting a larger free
     /// block down when needed, validating its free-canary, and scrubbing
     /// the intrusive freelist link + canary before returning.
+    #[track_caller]
     pub fn alloc(&mut self, order: usize) -> Option<u64> {
         if order >= MAX_ORDER {
             return None;
@@ -635,6 +636,7 @@ impl Buddy {
                     }
                     self.free -= 1 << order;
                     self.pgalloc += 1 << order;
+                    crate::kalloc::shadow_alloc_block_loc(a, order, core::panic::Location::caller());
                     return Some(a);
                 }
             }
@@ -646,6 +648,7 @@ impl Buddy {
     /// Free a 2^order-page block previously returned by alloc(order),
     /// rejecting invalid orders, misaligned/out-of-range physical addresses,
     /// and buddy double-frees (`CVE-2024-53105` `bad_page` class).
+    #[track_caller]
     pub fn free_pages(&mut self, mut addr: u64, mut order: usize) {
         if order >= MAX_ORDER || self.min_phys > self.max_phys {
             return;
@@ -663,8 +666,10 @@ impl Buddy {
         if unsafe { read64(addr + 8) } == (BUDDY_FREE_MAGIC ^ (order as u64))
             && self.contains(order, addr)
         {
+            crate::kalloc::shadow_note_dfrefused_loc(addr, order, core::panic::Location::caller());
             return; // double-free refused!
         }
+        crate::kalloc::shadow_free_block_loc(addr, order, core::panic::Location::caller());
         self.free += 1 << order;
         self.pgfree += 1 << order;
         while order + 1 < MAX_ORDER {

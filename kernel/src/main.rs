@@ -2747,6 +2747,72 @@ pub(crate) fn rustux_main(
     unsafe { core::arch::asm!("ud2", options(nomem, nostack)) };
     kprintln!(con, "rustux: cpu: IDT caught #UD and resumed");
 
+    // Corruption-hunt survey: the stray qwords overwriting user text
+    // are 16-aligned physical addresses inside the firmware-reserved
+    // gap 0x37394000..0x3994f000 (never buddy-owned). Census the gap:
+    // which pages carry content at boot, and what sits at the exact
+    // addresses observed in crash dumps.
+    {
+        let gap_lo = 0x3739_4000u64;
+        let gap_hi = 0x3994_f000u64;
+        let mut nz_ranges = 0u32;
+        let mut nz_pages = 0u32;
+        let mut run_start = 0u64;
+        let mut in_run = false;
+        let mut p = gap_lo;
+        while p < gap_hi {
+            let page = unsafe {
+                core::slice::from_raw_parts(mm::pmap(p) as *const u8, 4096)
+            };
+            let nonzero = page.iter().any(|&b| b != 0);
+            if nonzero {
+                nz_pages += 1;
+                if !in_run {
+                    in_run = true;
+                    run_start = p;
+                    nz_ranges += 1;
+                    if nz_ranges <= 24 {
+                        kprintln!(con, "rustux: gapscan: content starts {:#x}", p);
+                    }
+                }
+            } else if in_run {
+                in_run = false;
+                if nz_ranges <= 24 {
+                    kprintln!(con, "rustux: gapscan:   ..ends {:#x}", p);
+                }
+            }
+            p += 4096;
+        }
+        kprintln!(con, "rustux: gapscan: {} nonzero pages in {} ranges", nz_pages, nz_ranges);
+        let sp = user::statics_probe();
+        let names = ["tasks", "pipes", "vfiles", "shmsegs", "tcpsocks", "aioctxs", "iops", "mm_busy"];
+        for (i, &(addr, size)) in sp.iter().enumerate() {
+            kprintln!(con, "rustux: statics: {} @ {:#x} size {:#x} end {:#x}",
+                names[i], addr, size, addr + size as u64);
+        }
+        // Dump the full Task layout — matched offline against the
+        // corruption-value struct offsets (0xa70, 0x1000, 0x1710, 0x1bb0).
+        let layout = user::task_layout_probe();
+        for (name, off) in layout.iter() {
+            kprintln!(con, "rustux: tasklayout: {} {:#x}", name, off);
+        }
+        for &probe in &[0x392b_efe0u64, 0x392c_2430, 0x392c_30d0, 0x392c_5e10,
+                       0x392c_8cd0, 0x392c_9970, 0x392c_9e10, 0x392d_29c0] {
+            if probe >= gap_lo && probe < gap_hi {
+                let base = probe & !15;
+                let win = unsafe {
+                    core::slice::from_raw_parts(mm::pmap(base) as *const u8, 32)
+                };
+                let q0 = u64::from_le_bytes(win[0..8].try_into().unwrap());
+                let q1 = u64::from_le_bytes(win[8..16].try_into().unwrap());
+                let q2 = u64::from_le_bytes(win[16..24].try_into().unwrap());
+                let q3 = u64::from_le_bytes(win[24..32].try_into().unwrap());
+                kprintln!(con, "rustux: gapscan: @{:#x}: {:#x} {:#x} {:#x} {:#x}",
+                    probe, q0, q1, q2, q3);
+            }
+        }
+    }
+
     // Userspace milestone: the initrd IS the process table — every
     // cpio entry is enqueued as a Runnable task (private page tables,
     // private syscall stack, frames reclaimed on exit) and the whole

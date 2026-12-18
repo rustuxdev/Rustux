@@ -220,6 +220,157 @@ pub fn kmalloc(size: usize) -> *mut u8 {
 
 /// One zeroed 4KiB frame as a physical address — page-table and
 /// user-page allocator. Deref it through mm::pmap().
+// --- crash-hunt allocator shadow (forensic, temporary) -------------
+// bit per frame: set = allocated. Catches double-free (free with bit
+// clear) and alloc-of-live (alloc returns a frame whose bit is still
+// set). 4096 u64s cover 262144 frames = 1 GiB of physical memory.
+static mut ALLOC_SHADOW: [u64; 4096] = [0; 4096];
+
+#[inline(never)]
+fn shadow_caller() -> (u64, u64) {
+    // One and two frames up: the wrapper and its caller.
+    let mut rbp: u64;
+    // SAFETY: reading rbp is always valid; the chain walk is bounded
+    // and validated for alignment before each dereference.
+    unsafe { core::arch::asm!("mov {}, rbp", out(reg) rbp) };
+    let mut a = 0u64;
+    let mut b = 0u64;
+    if rbp >= 0x1000 && rbp & 7 == 0 {
+        a = unsafe { ((rbp + 8) as *const u64).read() };
+        let up = unsafe { (rbp as *const u64).read() };
+        if up >= 0x1000 && up & 7 == 0 && up > rbp {
+            b = unsafe { ((up + 8) as *const u64).read() };
+        }
+    }
+    (a, b)
+}
+
+static mut EVER_SHADOW: [u64; 4096] = [0; 4096];
+
+#[inline(never)]
+pub fn shadow_set(p: u64, allocated: bool, what: &str) {
+    let idx = (p >> 12) as usize;
+    if idx >= 4096 * 64 {
+        return;
+    }
+    let w = idx / 64;
+    let bit = idx % 64;
+    let cur = unsafe { (*core::ptr::addr_of_mut!(ALLOC_SHADOW))[w] };
+    let is_set = cur & (1u64 << bit) != 0;
+    let ev = unsafe { (*core::ptr::addr_of_mut!(EVER_SHADOW))[w] };
+    let was_ever = ev & (1u64 << bit) != 0;
+    // Report alloc-of-live always; report double-free only when the
+    // frame was once allocated (boot-time initial feeds are silent).
+    let report = if allocated {
+        is_set
+    } else {
+        !is_set && was_ever
+    };
+    if report {
+        let (c1, c2) = shadow_caller();
+        use core::fmt::Write;
+        let mut u = unsafe { crate::uart::Uart16550::new(crate::uart::COM1) };
+        u.init();
+        let kind = if allocated { "ALLOC-OF-LIVE" } else { "DOUBLE-FREE" };
+        let _ = writeln!(
+            u,
+            "rustux: kalloc-shadow: {} frame {:#x} {} caller={:#x}/{:#x}",
+            kind, p, what, c1, c2
+        );
+    }
+    let nm = if allocated { cur | (1u64 << bit) } else { cur & !(1u64 << bit) };
+    unsafe { (*core::ptr::addr_of_mut!(ALLOC_SHADOW))[w] = nm };
+    if allocated {
+        unsafe { (*core::ptr::addr_of_mut!(EVER_SHADOW))[w] = ev | (1u64 << bit) };
+    }
+}
+
+pub fn shadow_alloc_block(p: u64, order: usize) {
+    for i in 0..(1usize << order) {
+        shadow_set(p + (i as u64) * PAGE, true, "alloc");
+    }
+}
+
+pub fn shadow_free_block(p: u64, order: usize) {
+    for i in 0..(1usize << order) {
+        shadow_set(p + (i as u64) * PAGE, false, "free");
+    }
+}
+
+pub fn shadow_alloc_block_loc(p: u64, order: usize, loc: &'static core::panic::Location) {
+    for i in 0..(1usize << order) {
+        shadow_set_loc(p + (i as u64) * PAGE, true, "alloc", loc);
+    }
+}
+
+pub fn shadow_free_block_loc(p: u64, order: usize, loc: &'static core::panic::Location) {
+    for i in 0..(1usize << order) {
+        shadow_set_loc(p + (i as u64) * PAGE, false, "free", loc);
+    }
+}
+
+/// Location-aware variant: reports the true caller's file:line.
+#[inline(never)]
+pub fn shadow_set_loc(p: u64, allocated: bool, what: &str, loc: &'static core::panic::Location) {
+    let idx = (p >> 12) as usize;
+    if idx >= 4096 * 64 {
+        return;
+    }
+    let w = idx / 64;
+    let bit = idx % 64;
+    let cur = unsafe { (*core::ptr::addr_of_mut!(ALLOC_SHADOW))[w] };
+    let is_set = cur & (1u64 << bit) != 0;
+    let ev = unsafe { (*core::ptr::addr_of_mut!(EVER_SHADOW))[w] };
+    let was_ever = ev & (1u64 << bit) != 0;
+    let report = if allocated {
+        is_set
+    } else {
+        !is_set && was_ever
+    };
+    if report {
+        use core::fmt::Write;
+        let mut u = unsafe { crate::uart::Uart16550::new(crate::uart::COM1) };
+        u.init();
+        let kind = if allocated { "ALLOC-OF-LIVE" } else { "DOUBLE-FREE" };
+        let _ = writeln!(
+            u,
+            "rustux: kalloc-shadow: {} frame {:#x} {} at {}:{}",
+            kind, p, what, loc.file(), loc.line()
+        );
+    }
+    let nm = if allocated { cur | (1u64 << bit) } else { cur & !(1u64 << bit) };
+    unsafe { (*core::ptr::addr_of_mut!(ALLOC_SHADOW))[w] = nm };
+    if allocated {
+        unsafe { (*core::ptr::addr_of_mut!(EVER_SHADOW))[w] = ev | (1u64 << bit) };
+    }
+}
+
+pub fn shadow_note_dfrefused_loc(addr: u64, order: usize, loc: &'static core::panic::Location) {
+    use core::fmt::Write;
+    let mut u = unsafe { crate::uart::Uart16550::new(crate::uart::COM1) };
+    u.init();
+    let _ = writeln!(
+        u,
+        "rustux: kalloc-shadow: DOUBLE-FREE-REFUSED frame {:#x} order{} at {}:{}",
+        addr, order, loc.file(), loc.line()
+    );
+}
+
+/// The buddy's content-canary double-free refusal fired — a REAL
+/// double-free attempt, silently swallowed until now. Log it.
+pub fn shadow_note_dfrefused(addr: u64, order: usize) {
+    let (c1, c2) = shadow_caller();
+    use core::fmt::Write;
+    let mut u = unsafe { crate::uart::Uart16550::new(crate::uart::COM1) };
+    u.init();
+    let _ = writeln!(
+        u,
+        "rustux: kalloc-shadow: DOUBLE-FREE-REFUSED frame {:#x} order{} caller={:#x}/{:#x}",
+        addr, order, c1, c2
+    );
+}
+// --- end crash-hunt allocator shadow --------------------------------
+
 pub fn alloc_frame() -> Option<u64> {
     let f = irq_save();
     let alloc = unsafe { &mut *core::ptr::addr_of_mut!(ALLOC) };
@@ -255,6 +406,22 @@ pub fn free_frames_order(p: u64, order: usize) {
     if p == 0 || p & (PAGE - 1) != 0 {
         return;
     }
+    // Crash-hunt drwatch hygiene: same disarm as free_frame, but the
+    // watched frame may sit anywhere inside this multi-page block.
+    {
+        let mut dr0: u64 = 0;
+        // SAFETY: reading dr0 is always valid at CPL0.
+        unsafe { core::arch::asm!("mov {}, dr0", out(reg) dr0) };
+        let wf = crate::mm::unpmap(dr0) & !(PAGE - 1);
+        if dr0 != 0 && wf >= p && wf < p + (PAGE << order) {
+            use core::fmt::Write;
+            let mut u = unsafe { crate::uart::Uart16550::new(crate::uart::COM1) };
+            u.init();
+            let _ = writeln!(u, "rustux: drwatch: watched frame {:#x} freed(order{}) — disarming", wf, order);
+            // SAFETY: dr7 write is always valid at CPL0.
+            unsafe { core::arch::asm!("mov dr7, {}", in(reg) 0u64) };
+        }
+    }
     let f = irq_save();
     let alloc = unsafe { &mut *core::ptr::addr_of_mut!(ALLOC) };
     alloc.buddy.free_pages(p, order);
@@ -266,6 +433,22 @@ pub fn free_frames_order(p: u64, order: usize) {
 pub fn free_frame(p: u64) {
     if p == 0 || p & (PAGE - 1) != 0 {
         return;
+    }
+    // Crash-hunt drwatch hygiene (forensic, temporary): if the frame
+    // backing the armed watchpoint is freed, any later hit is reuse
+    // noise — disarm so surviving hits are writes to LIVE text only.
+    {
+        let mut dr0: u64 = 0;
+        // SAFETY: reading dr0 is always valid at CPL0.
+        unsafe { core::arch::asm!("mov {}, dr0", out(reg) dr0) };
+        if dr0 != 0 && crate::mm::unpmap(dr0) & !(PAGE - 1) == p {
+            use core::fmt::Write;
+            let mut u = unsafe { crate::uart::Uart16550::new(crate::uart::COM1) };
+            u.init();
+            let _ = writeln!(u, "rustux: drwatch: watched frame {:#x} freed — disarming", p);
+            // SAFETY: dr7 write is always valid at CPL0.
+            unsafe { core::arch::asm!("mov dr7, {}", in(reg) 0u64) };
+        }
     }
     let f = irq_save();
     let alloc = unsafe { &mut *core::ptr::addr_of_mut!(ALLOC) };
