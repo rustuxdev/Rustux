@@ -211,6 +211,39 @@ struct ShmSeg {
 
 const SHMSEG_EMPTY: Option<ShmSeg> = None;
 static mut SHMSEGS: [Option<ShmSeg>; MAX_SHM_SEGS] = [SHMSEG_EMPTY; MAX_SHM_SEGS];
+/// Mint template: reserving a slot with `segs[i] = SHMSEG_SOME_ZERO`
+/// is a static-to-static copy that never touches the kernel stack.
+/// The 32 KiB inline frames[] payload must NEVER live on a 48 KiB
+/// kstack — constructing or taking a ShmSeg by value overflows it
+/// mid-syscall, and the spill frames land in freshly-filled user
+/// pages (the apt "gpgv/apt-key died unexpectedly" corruption family).
+static SHMSEG_SOME_ZERO: Option<ShmSeg> = Some(ShmSeg {
+    frames: [0; SHM_MAX_PAGES],
+    nframes: 0,
+    refs: 0,
+    sysv: false,
+    key: 0,
+    ns: 0,
+    size: 0,
+    mode: 0,
+    rmid: false,
+    gen: 0,
+});
+/// Reserve `segs[i]` with the zeroed template via a direct
+/// static-to-slot copy — the 32 KiB payload never passes through
+/// the kernel stack.
+fn shmseg_reserve(segs: &mut [Option<ShmSeg>; MAX_SHM_SEGS], i: usize) {
+    // SAFETY: source is an immutable, fully-initialized static; the
+    // destination is a whole slot of the same type, so the byte copy
+    // yields a valid Some with every field zero.
+    unsafe {
+        core::ptr::copy_nonoverlapping(
+            &SHMSEG_SOME_ZERO as *const Option<ShmSeg>,
+            &mut segs[i] as *mut Option<ShmSeg>,
+            1,
+        );
+    }
+}
 
 /// Per-slot generation stamped into SysV shmids
 /// ((gen << 16) | slot) — a freed-then-reused slot never answers
@@ -273,11 +306,20 @@ fn shm_unref(seg: usize) {
         false
     };
     if dead {
-        if let Some(s) = segs[seg].take() {
-            for f in s.frames.iter().take(s.nframes as usize) {
-                kalloc::free_frame(*f);
+        // Free the frames through a borrow and clear the slot in
+        // place. NEVER move the ShmSeg out by value: frames[] is a
+        // 32 KiB inline array, and a take() copy alone overflows
+        // the 48 KiB kernel stack mid-syscall — the stack spills
+        // then land in unrelated freshly-filled user pages (the
+        // apt gpgv/apt-key "died unexpectedly" corruption family).
+        if let Some(s) = segs[seg].as_mut() {
+            for i in 0..s.nframes as usize {
+                kalloc::free_frame(s.frames[i]);
             }
+            s.nframes = 0;
         }
+        // No Drop impl: overwriting Some(_) with None drops in place.
+        segs[seg] = None;
     }
 }
 
@@ -5366,11 +5408,15 @@ fn ipcns_purge(ns: u8) {
                     s.rmid = true;
                 }
                 if seg.as_ref().is_some_and(|s| s.refs == 0) {
-                    if let Some(s) = seg.take() {
-                        for f in s.frames.iter().take(s.nframes as usize) {
-                            kalloc::free_frame(*f);
+                    // In-place free — a take() would copy the 32 KiB
+                    // frames[] onto the kstack and overflow it.
+                    if let Some(s) = seg.as_mut() {
+                        for i in 0..s.nframes as usize {
+                            kalloc::free_frame(s.frames[i]);
                         }
+                        s.nframes = 0;
                     }
+                    *seg = None;
                 }
             }
         }
@@ -16377,30 +16423,30 @@ fn shm_mmap(t: &mut Task, addr: u64, len: u64, prot: u64, flags: u64) -> u64 {
         };
         v
     };
-    let mut s = ShmSeg {
-        frames: [0; SHM_MAX_PAGES],
-        nframes: 0,
-        refs: 1,
-        sysv: false,
-        key: 0,
-        ns: 0,
-        size: 0,
-        mode: 0,
-        rmid: false,
-        gen: 0,
-    };
+    // Mint IN PLACE: reserve the slot with the static template (a
+    // static-to-static copy) and fill every field through a borrow —
+    // a `let mut s = ShmSeg {...}` local would put the 32 KiB
+    // frames[] on the kstack and overflow it.
+    let segs = unsafe { &mut *core::ptr::addr_of_mut!(SHMSEGS) };
+    shmseg_reserve(segs, seg);
     let leaf = prot_leaf(prot);
     let mut mapped = 0usize;
-    for i in 0..npages {
-        let Some(f) = kalloc::alloc_frame() else {
-            break;
+    {
+        let Some(s) = segs[seg].as_mut() else {
+            unreachable!("just-reserved shm slot");
         };
-        if !map_frame(t, va + (i as u64) * PAGE, f, leaf) {
-            kalloc::free_frame(f);
-            break;
+        for i in 0..npages {
+            let Some(f) = kalloc::alloc_frame() else {
+                break;
+            };
+            if map_frame(t, va + (i as u64) * PAGE, f, leaf) {
+                s.frames[i] = f;
+                mapped = i + 1;
+            } else {
+                kalloc::free_frame(f);
+                break;
+            }
         }
-        s.frames[i] = f;
-        mapped = i + 1;
     }
     if mapped < npages {
         // Roll back: unmap_page frees each mapped frame — the VMA
@@ -16412,11 +16458,17 @@ fn shm_mmap(t: &mut Task, addr: u64, len: u64, prot: u64, flags: u64) -> u64 {
             v += PAGE;
         }
         flush_tlb();
+        // The reserved slot goes back to empty for the next mint.
+        segs[seg] = None;
         return ENOMEM;
     }
-    s.nframes = npages as u32;
-    let segs = unsafe { &mut *core::ptr::addr_of_mut!(SHMSEGS) };
-    segs[seg] = Some(s);
+    {
+        let Some(s) = segs[seg].as_mut() else {
+            unreachable!("just-reserved shm slot");
+        };
+        s.nframes = npages as u32;
+        s.refs = 1;
+    }
     t.shms[t.nshms] = (va, va + len, seg as u8);
     t.nshms += 1;
     range_add(t, va, va + len, prot_rng(prot));
@@ -16530,34 +16582,46 @@ pub fn sys_shmget(key: u64, size: u64, shmflg: u64) -> u64 {
     if live_pages + npages as u64 > SHMALL_PAGES as u64 {
         return ENOSPC_;
     }
-    let mut frames = [0u64; SHM_MAX_PAGES];
+    // Mint IN PLACE: the 32 KiB frames[] must never sit on the
+    // kstack (overflow — see shm_unref). Reserve the slot with the
+    // static template, allocate straight into it, roll back by
+    // clearing the slot.
+    gens[slot] = gens[slot].wrapping_add(1);
+    shmseg_reserve(segs, slot);
     let mut got = 0usize;
-    for f in frames.iter_mut().take(npages) {
-        let Some(p) = kalloc::alloc_frame() else {
-            break;
+    {
+        let Some(s) = segs[slot].as_mut() else {
+            unreachable!("just-reserved shm slot");
         };
-        *f = p;
-        got += 1;
+        for i in 0..npages {
+            let Some(p) = kalloc::alloc_frame() else {
+                break;
+            };
+            s.frames[i] = p;
+            got += 1;
+        }
     }
     if got < npages {
-        for f in &frames[..got] {
-            kalloc::free_frame(*f);
+        if let Some(s) = segs[slot].as_mut() {
+            for i in 0..got {
+                kalloc::free_frame(s.frames[i]);
+            }
         }
+        segs[slot] = None;
         return ENOSPC_;
     }
-    gens[slot] = gens[slot].wrapping_add(1);
-    segs[slot] = Some(ShmSeg {
-        frames,
-        nframes: npages as u32,
-        refs: 0,
-        sysv: true,
-        key,
-        ns: ipc_cur(),
-        size,
-        mode: (shmflg & 0o777) as u32,
-        rmid: false,
-        gen: gens[slot],
-    });
+    {
+        let Some(s) = segs[slot].as_mut() else {
+            unreachable!("just-reserved shm slot");
+        };
+        s.nframes = npages as u32;
+        s.sysv = true;
+        s.key = key;
+        s.ns = ipc_cur();
+        s.size = size;
+        s.mode = (shmflg & 0o777) as u32;
+        s.gen = gens[slot];
+    }
     ((gens[slot] as u64) << 16) | slot as u64
 }
 
@@ -16804,11 +16868,15 @@ pub fn sys_shmctl(id: u64, cmd: u64, buf: u64, compat: bool) -> u64 {
                 s.rmid = true;
             }
             if segs[slot].as_ref().is_some_and(|s| s.refs == 0) {
-                if let Some(s) = segs[slot].take() {
-                    for f in s.frames.iter().take(s.nframes as usize) {
-                        kalloc::free_frame(*f);
+                // In-place free — a take() would copy the 32 KiB
+                // frames[] onto the kstack and overflow it.
+                if let Some(s) = segs[slot].as_mut() {
+                    for i in 0..s.nframes as usize {
+                        kalloc::free_frame(s.frames[i]);
                     }
+                    s.nframes = 0;
                 }
+                segs[slot] = None;
             }
             0
         }
