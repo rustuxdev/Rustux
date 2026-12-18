@@ -8515,6 +8515,16 @@ impl Task {
 
 /// The task table — the scheduler's world. Tasks are never moved
 /// once slotted: ctx pointers handed to the asm must stay stable.
+/// Corruption-hunt family detector (forensic): the corruption values
+/// are addresses inside the static tasks table — whose position moves
+/// with every kernel build. Never hardcode the range (16 boots went
+/// blind that way): compute it from the table itself.
+fn in_tasks_table(v: u64) -> bool {
+    let base = core::ptr::addr_of!(TASKS) as u64;
+    let end = base + core::mem::size_of::<[Option<Task>; MAX_TASKS]>() as u64;
+    (base..end).contains(&v)
+}
+
 static mut TASKS: [Option<Task>; MAX_TASKS] = [const { None }; MAX_TASKS];
 
 /// SCHED_DEADLINE admission ledger (run-599): the sum of the dl_bw
@@ -9785,7 +9795,7 @@ pub fn fault_forensics(ctx: &UCtx) {
             let mut qb = [0u8; 8];
             if read_task_bytes(pml4, va, &mut qb) {
                 let v = u64::from_le_bytes(qb);
-                if (0x392b_0000..0x392e_0000).contains(&v) {
+                if in_tasks_table(v) {
                     // FAMILY hit — the true corruption signature. Print
                     // the victim page's own physical frame: inside the
                     // tasks-table extent (0x392adfe0..0x3958a5e0) means
@@ -15753,17 +15763,17 @@ pub fn mutscan_tick(rip: u64) {
             continue;
         }
         let base = crate::mm::pmap(pa) as *const u64;
-        // Hot-window scan: every observed family hit sits at page
-        // offset 0xc00..0xe00 — scanning only those 64 qwords keeps
-        // the tick cost negligible (timing perturbation suppresses
-        // the reproduction). Full-page scans stay for fault time.
-        for i in 96usize..128usize {
+        // Hot-window scan covering both observed hit families:
+        // qwords 96..128 (bytes 0x300..0x400 — the mutscan hits) and
+        // 384..512 (bytes 0xc00..0x1000 — the fault-time hits at
+        // 0xd00/0xd20). Full-page scans stay for fault time.
+        for i in (96usize..128usize).chain(384usize..512usize) {
             // SAFETY: pa is a physical frame; physmap covers all RAM.
             // Freed/reused frames still read validly — the family
             // signature is specific enough that reuse noise is a
             // non-issue.
             let w = unsafe { base.add(i).read() };
-            if (0x392b_0000..0x392e_0000).contains(&w) && w & 0xf == 0 {
+            if in_tasks_table(w) && w & 0xf == 0 {
                 if legit[i / 64] >> (i % 64) & 1 != 0 {
                     continue; // family-shaped file content, clean at fill
                 }
@@ -15776,6 +15786,25 @@ pub fn mutscan_tick(rip: u64) {
                     "rustux: mutscan: HIT frame={:#x} va={:#x} off={:#x} val={:#x} tick={} rip={:#x} task={} pml4={:#x}",
                     pa, va + i as u64 * 8, i * 8, w, tick, rip, tn, pml4
                 );
+                // Capture the instruction bytes at the interrupted rip —
+                // offline match against kernel.efi's .text identifies
+                // the executing function without needing symbols.
+                if rip != 0 {
+                    let _ = write!(u, "rustux: mutscan: ripbytes:");
+                    for b in 0..24u64 {
+                        // SAFETY: kernel text is identity-mapped; a wild
+                        // rip may still fault — guard by checking the
+                        // physmap/kernel range crudely first.
+                        if !(0x37000000..0x3a000000).contains(&rip) {
+                            break;
+                        }
+                        let byte = (rip + b) as *const u8;
+                        // SAFETY: rip range-checked above.
+                        let v = unsafe { byte.read() };
+                        let _ = write!(u, " {:02x}", v);
+                    }
+                    let _ = writeln!(u);
+                }
                 // Mark reported so the sweep doesn't spam the same
                 // frame every pass.
                 unsafe { MUTREG[idx].4 = 1 };
@@ -16078,7 +16107,7 @@ pub fn sys_mmap(addr: u64, len: u64, prot: u64, flags: u64, fd: u64, off: u64) -
                         // qword must ALSO differ from the backing file
                         // bytes at the same position — file content
                         // legitimately carries such values by chance.
-                        if (0x392b_0000..0x392e_0000).contains(&w) && w & 0xf == 0 {
+                        if in_tasks_table(w) && w & 0xf == 0 {
                             let mempos = pva + i * 8;
                             let foff = off + (mempos - va);
                             let differs = if (foff as usize) + 8 <= dlen {
