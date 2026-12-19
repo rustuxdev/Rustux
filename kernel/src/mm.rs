@@ -109,9 +109,17 @@ unsafe fn read64(addr: u64) -> u64 {
 }
 
 /// GiB of address space the identity map + physmap must cover: end of the
-/// highest memory-map descriptor, rounded up, clamped to `[4, 131_072]` GiB
+/// highest memory-map descriptor, rounded up, clamped to `[1024, 131_072]` GiB
 /// (`256` PDPTs = 128 TiB, the architectural 4-level paging ceiling of
 /// `PML4[256..512]` so `build_identity_map` can never overflow `PML4[511]`).
+/// The 1024 GiB floor is load-bearing, not slack: drivers dereference
+/// PCI BARs through pmap(), and the firmware's 64-bit MMIO window
+/// (observed at 32 GiB and at 768 GiB on different CI hosts) is not
+/// reliably described by a UEFI memory-map descriptor. Sizing the
+/// map from descriptors alone left BARs unmapped on hosts whose
+/// window sat above the highest descriptor (nvme #PF at
+/// PHYSMAP+0x800028014 with a 4 GiB map). 1024 GiB costs 2053
+/// table frames (~8 MiB) and covers every observed window.
 pub fn map_gib(mmap: &[MapEnt]) -> u64 {
     let mut end = 0u64;
     for d in mmap {
@@ -122,7 +130,7 @@ pub fn map_gib(mmap: &[MapEnt]) -> u64 {
             end = e;
         }
     }
-    end.div_ceil(GIB).clamp(4, 256 * 512)
+    end.div_ceil(GIB).clamp(1024, 256 * 512)
 }
 
 /// Number of 4 KiB table frames the identity map + physmap need for

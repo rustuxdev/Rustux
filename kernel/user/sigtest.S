@@ -8,7 +8,15 @@
 # about to enter read() -- an unsynchronized kill can land before
 # the parent blocks (handler runs, then read() sleeps forever on
 # the empty pipe), which under KVM/real parallelism hung the whole
-# boot suite (CI tabs=2, sigtest never exiting).
+# boot suite (CI tabs=2, sigtest never exiting). Entry-sync alone
+# still leaves a window: the parent can be preempted between the
+# ready-byte write returning and read() entry, the kill lands and
+# the handler runs there, and read() then blocks forever (same
+# tabs=2 signature, fork CI 2026-12-18). Backstop: SIGALRM with
+# the same handler armed before the ready byte -- if SIGUSR1 was
+# consumed early, the alarm interrupts the blocked read instead;
+# either way read() returns -EINTR with the marker set. Cancelled
+# right after read() returns so it cannot disturb wait4.
     .section .text
     .globl _start
 _start:
@@ -24,6 +32,16 @@ _start:
     je 1f
     inc %r15d
 1:
+    # sigaction(SIGALRM=14, {handler}) -> 0 (backstop, see header)
+    mov $13, %eax
+    mov $14, %edi
+    lea act(%rip), %rsi
+    xor %edx, %edx
+    syscall
+    test %rax, %rax
+    je 11f
+    inc %r15d
+11:
     # sigaction(32, ...) -> EINVAL
     mov $13, %eax
     mov $32, %edi
@@ -94,6 +112,10 @@ _start:
 
 parent:
     mov %rax, %r12              # child pid
+    # alarm(3): backstop interrupt for the blocked read below
+    mov $37, %eax
+    mov $3, %edi
+    syscall
     # signal ready, then immediately block in read: the child
     # cannot kill before this byte, and its wake latency dwarfs
     # the few instructions to the blocking read
@@ -110,7 +132,12 @@ parent:
     mov $1, %edx
     xor %eax, %eax
     syscall
-    cmp $-4, %rax               # -EINTR
+    mov %rax, %r13              # save read result
+    # alarm(0): cancel backstop before wait4
+    mov $37, %eax
+    xor %edi, %edi
+    syscall
+    cmp $-4, %r13               # -EINTR
     je 7f
     inc %r15d
 7:

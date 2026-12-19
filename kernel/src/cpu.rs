@@ -776,7 +776,34 @@ extern "win64" fn report_frame(f: &mut TrapFrame, regs: *mut SavedRegs) {
                             }
                         }
                         crate::log::drain_task();
+                        // Frame + descriptor dump: an iret #GP
+                        // (err=0x28, SS index 5) is only diagnosable
+                        // with the saved ctx selectors and this
+                        // cpu's live GDT user slots side by side.
+                        let (crip, ccs, crsp, css) = crate::user::surgeon_ctx_dump();
+                        let _ = writeln!(
+                            u,
+                            "rustux: surgeon: ctx rip={:#x} cs={:#x} rsp={:#x} ss={:#x} cpu={} gdt5={:#x} gdt6={:#x}",
+                            crip,
+                            ccs,
+                            crsp,
+                            css,
+                            cpu_slot(),
+                            gdt_entry(5),
+                            gdt_entry(6)
+                        );
                         crate::surgeon::leave();
+                        // The kill runs full exit bookkeeping +
+                        // pick_ready over TASKS — BKL territory.
+                        // A fault at the resume boundary (sched_iret
+                        // after switch_to's release_all) holds no
+                        // BKL, so without this claim the teardown
+                        // races every other cpu's scheduler (global
+                        // IN_PICK, reap of held stacks) and can
+                        // strand the boot. Recursive when the
+                        // faulting syscall already holds it; the
+                        // exit paths release_all at their boundary.
+                        crate::smp::bkl_lock();
                         // Diverges: the dead task never resumes, the
                         // scheduler picks the next one and the kernel
                         // survives. exit_status SIGKILL — the fault was
@@ -1016,6 +1043,13 @@ extern "C" fn sched_dispatch() -> ! {
         "pop rdx",
         "pop rcx",
         "pop rax",
+        // User frame only: a kernel-CS img must resume CPL0
+        // untouched — forcing RPL there would #GP the tick return.
+        "test byte ptr [rsp + 8], 3",
+        "jz 2f",
+        "or qword ptr [rsp + 8], 3",
+        "or qword ptr [rsp + 32], 3",
+        "2:",
         "iretq",
         t = sym sched_tick_frame,
     );
@@ -1107,6 +1141,13 @@ extern "C" fn ap_sched_dispatch() -> ! {
         "pop rdx",
         "pop rcx",
         "pop rax",
+        // User frame only: a kernel-CS img must resume CPL0
+        // untouched — forcing RPL there would #GP the tick return.
+        "test byte ptr [rsp + 8], 3",
+        "jz 2f",
+        "or qword ptr [rsp + 8], 3",
+        "or qword ptr [rsp + 32], 3",
+        "2:",
         "iretq",
         t = sym ap_tick_frame,
     );

@@ -208,8 +208,11 @@ const MSR_TSC_AUX: u32 = 0xc000_0103;
 /// from TSC_AUX — the same value rdtscp leaves in ecx, so the vdso
 /// getcpu path can reuse it without a syscall.
 pub fn current_cpu() -> u32 {
-    // SAFETY: TSC_AUX is architectural on every x86-64 part QEMU
-    // exposes; ring-0 read always legal.
+    // SAFETY: TSC_AUX exists only when CPUID.80000001H:ECX.RDTSCP
+    // (bit 27) is advertised — the qemu64 model does NOT include it
+    // by default, and under KVM rdmsr/wrmsr on it #GPs (observed on
+    // CI hosts). The Makefile therefore pins +rdtscp on every -cpu
+    // line; do not drop it.
     (unsafe { cpu::rdmsr(MSR_TSC_AUX) } & 0xffff_ffff) as u32
 }
 

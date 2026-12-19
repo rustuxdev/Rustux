@@ -951,6 +951,7 @@ fn pipe_order(cap: usize) -> usize {
 
 /// Allocate a zeroed contiguous ring for `cap` usable bytes.
 /// Returns (phys, order); order feeds free_frames_order.
+#[track_caller]
 fn pipe_alloc(cap: usize) -> Option<(u64, usize)> {
     let order = pipe_order(cap);
     kalloc::alloc_frames(order).map(|b| (b, order))
@@ -71941,6 +71942,11 @@ fn exit_bookkeeping(n: usize) {
 }
 
 fn exit_bookkeeping_body(n: usize) {
+    // Stall-watch progress stamp: every death is forward progress.
+    LAST_EXIT_TICK.store(
+        crate::apic::TICKS.load(core::sync::atomic::Ordering::Relaxed),
+        core::sync::atomic::Ordering::Relaxed,
+    );
     let tasks = unsafe { &mut *core::ptr::addr_of_mut!(TASKS) };
     let Some(t) = tasks.get_mut(n).and_then(|s| s.as_mut()) else {
         return;
@@ -72562,6 +72568,13 @@ pub fn ap_dispatch() {
     // read only costs a redundant pick; a missed one resolves at the
     // next wake (bounded by the cpu's own timer tick).
     let c = cpu::cpu_slot();
+    // Park context runs on the AP boot stack, provably off the
+    // switch-window stack HELD_PREV pins — clear it here, before
+    // the hint gate: a Runnable task affine only to another cpu
+    // (ia32test mask=0x1) makes hint false forever on this AP, so
+    // pick_ready (the other clear site) never runs here and the
+    // stale pin blocks every cpu's pick_held indefinitely.
+    unsafe { (*core::ptr::addr_of_mut!(HELD_PREV))[c] = usize::MAX };
     let hint = unsafe { &*core::ptr::addr_of!(TASKS) }
         .iter()
         .flatten()
@@ -72614,6 +72627,37 @@ fn block_switch() -> ! {
             let tasks = unsafe { &*core::ptr::addr_of!(TASKS) };
             if run_over(tasks) {
                 syscall::terminate()
+            }
+        } else {
+            // Stranded cur, block_switch mirror of the ap_tick
+            // detach: this AP's task blocked here (so no CPL3 frame
+            // ever re-enters ap_tick — timer ticks land on this
+            // kernel idle loop and only bill stime), then woke
+            // Runnable with a mask excluding this cpu (ia32test
+            // mask=0x1 on AP2). pick_ready can never pick it here
+            // (affinity) and no other cpu can pick it while
+            // CUR_I[c] pins it (pick_held), so hlt-looping here
+            // wedges it forever. Detach to the park context like
+            // the AP exit path: the resumed ap_dispatch frame
+            // clears CUR_I/HELD_PREV off this kstack, then the
+            // affine cpu picks the task (kf_sp resume included).
+            let c = cpu::cpu_slot();
+            let cur = unsafe { (*core::ptr::addr_of!(CUR_I))[c] };
+            let tasks = unsafe { &*core::ptr::addr_of!(TASKS) };
+            if cur != usize::MAX
+                && tasks.get(cur).and_then(|s| s.as_ref()).is_some_and(|t| {
+                    t.state == TaskState::Runnable
+                        && !klib::mig::affine(t.cpu_mask, c as u32)
+                })
+            {
+                // SAFETY: kernel_pml4 is always live; the dead
+                // frame's pml4 must not be reaped under our fetches.
+                unsafe {
+                    core::arch::asm!("mov cr3, {}", in(reg) crate::mm::kernel_pml4())
+                };
+                crate::smp::bkl_release_all();
+                crate::smp::resched_kick(0);
+                crate::smp::park_resume()
             }
         }
         crate::smp::bkl_unlock();
@@ -72808,6 +72852,27 @@ pub fn ap_tick(img: &mut UCtx) -> *const UCtx {
                 if run_over(tasks) {
                     crate::smp::resched_kick(0);
                 }
+                // Stranded cur (Runnable, mask excludes this AP):
+                // pick_ready can never pick it here (affinity) and
+                // no other cpu can pick it while CUR_I[c] pins it
+                // (pick_held) — idling in this IRQ loop wedges it
+                // forever (ia32test mask=0x1). Detach to the park
+                // context like the AP exit path: ap_dispatch clears
+                // CUR_I/HELD_PREV off this kstack, then cpu 0 picks.
+                {
+                    let tasks = unsafe { &*core::ptr::addr_of!(TASKS) };
+                    if tasks[cur].as_ref().is_some_and(|t| {
+                        t.state == TaskState::Runnable
+                            && !klib::mig::affine(t.cpu_mask, cpu::cpu_slot() as u32)
+                    }) {
+                        crate::surgeon::irq_exit();
+                        unsafe {
+                            core::arch::asm!("mov cr3, {}", in(reg) crate::mm::kernel_pml4())
+                        };
+                        crate::smp::bkl_release_all();
+                        crate::smp::park_resume()
+                    }
+                }
                 // Polite idle: release the BKL across the hlt so this
                 // cpu's sleep never wedges a sibling's syscall.
                 crate::smp::bkl_release_all();
@@ -72850,7 +72915,55 @@ pub fn ap_tick(img: &mut UCtx) -> *const UCtx {
 /// un-contended timer IRQ, and from tick_svc_deferred (a work-ring
 /// item) when the tick lost the lock — so a kernel-bound stretch
 /// can't freeze deadline service for its whole duration.
+/// Tick of the last task death — the progress watchdog's heartbeat.
+static LAST_EXIT_TICK: core::sync::atomic::AtomicU64 =
+    core::sync::atomic::AtomicU64::new(0);
+
+/// Progress watchdog: the idle stall-watch in tick() only fires
+/// when NOTHING is Runnable, so a wedge with a live Runnable task
+/// (spinning, or stranded off-cpu) hangs silently until the CI
+/// timeout — the tabs=2 boot hangs. This one keys on progress
+/// instead: live tasks remain but no task has exited for 15 s of
+/// guest time (the suite's longest legit inter-exit gap is the
+/// ~4.4 s network stretch), so dump the live table. Repeats every
+/// 15 s while wedged; a normal boot never reaches the threshold.
+/// Runs from tick_services (BKL held, also via the deferred path
+/// when the tick loses the lock), checked once a second.
+fn progress_watchdog() {
+    static LAST_DUMP_TICK: core::sync::atomic::AtomicU64 =
+        core::sync::atomic::AtomicU64::new(0);
+    let now = crate::apic::TICKS.load(core::sync::atomic::Ordering::Relaxed);
+    if !now.is_multiple_of(100) {
+        return;
+    }
+    let last_exit = LAST_EXIT_TICK.load(core::sync::atomic::Ordering::Relaxed);
+    if now.wrapping_sub(last_exit) < 1500 {
+        return;
+    }
+    let tasks = unsafe { &*core::ptr::addr_of!(TASKS) };
+    let live = tasks
+        .iter()
+        .flatten()
+        .filter(|t| t.state != TaskState::Exited)
+        .count();
+    if live == 0 || run_over(tasks) {
+        return;
+    }
+    let last_dump = LAST_DUMP_TICK.load(core::sync::atomic::Ordering::Relaxed);
+    if last_dump != 0 && now.wrapping_sub(last_dump) < 1500 {
+        return;
+    }
+    LAST_DUMP_TICK.store(now, core::sync::atomic::Ordering::Relaxed);
+    crate::log::printk(format_args!(
+        "rustux: progress-watch: no task exit for {} ticks, {} live",
+        now.wrapping_sub(last_exit),
+        live
+    ));
+    stall_task_dump(now.wrapping_sub(last_exit));
+}
+
 fn tick_services() {
+    progress_watchdog();
     dl_service(); // DL replenishments / CBS wakeup rules
     poll_expire(); // timed poll waits age one tick
     uring_tick(); // parked io_uring TIMEOUTs fire
@@ -72908,6 +73021,11 @@ pub fn stall_task_dump(idle_ticks: u64) {
         "rustux: task-dump (idle {} ticks)",
         idle_ticks
     ));
+    crate::log::printk(format_args!(
+        "    cur_i={:?} held_prev={:?}",
+        unsafe { &*core::ptr::addr_of!(CUR_I) },
+        unsafe { &*core::ptr::addr_of!(HELD_PREV) }
+    ));
     for (i, s) in tasks.iter().enumerate() {
         let Some(t) = s else { continue };
         if t.state == TaskState::Exited {
@@ -72916,8 +73034,12 @@ pub fn stall_task_dump(idle_ticks: u64) {
         let nend = t.name.iter().position(|&b| b == 0).unwrap_or(16);
         let nm = core::str::from_utf8(&t.name[..nend]).unwrap_or("?");
         crate::log::printk(format_args!(
-            "  [{i}] pid={} {} {:?} {:?} dl={} pend={:#x} mask={:#x}",
-            t.pid, nm, t.state, t.wait_on, t.wait_deadline, t.pending, t.sigmask
+            "  [{i}] pid={} ppid={} {} {:?} {:?} dl={} pend={:#x} mask={:#x}",
+            t.pid, t.ppid, nm, t.state, t.wait_on, t.wait_deadline, t.pending, t.sigmask
+        ));
+        crate::log::printk(format_args!(
+            "    home_cpu={} cpu_mask={:#x} ctx rip={:#x} rsp={:#x} utime={} stime={}",
+            t.home_cpu, t.cpu_mask, t.ctx.rip, t.ctx.rsp, t.utime, t.stime
         ));
         crate::log::printk(format_args!(
             "    wptr={:#x} wlen={:#x} wptr2={:#x} wptr3={:#x} itimer0={:?}",
@@ -81635,6 +81757,14 @@ static mut KSTACK_LIVE: u64 = 0;
 /// which the direct-alloc path rounds to order-4 (16 pages).
 const KSTACK_PAGES: u64 = 16;
 
+/// Live kstack count for the end-of-run leakprobe: each kstack is
+/// an order-4 buddy block (16 frames), so a leak that is an exact
+/// multiple of 16 with kstack_live>0 after reap_all names stacks
+/// whose Task slot vanished without reap.
+pub fn kstack_live() -> u64 {
+    unsafe { *core::ptr::addr_of!(KSTACK_LIVE) }
+}
+
 fn kstack_alloc() -> u64 {
     let ks = kalloc::kmalloc(KSTACK_SIZE) as u64;
     if ks != 0 {
@@ -82614,6 +82744,22 @@ pub(crate) fn surgeon_cur_task_alive() -> bool {
 /// wrong. Diverges into the scheduler exactly like fault_signal's
 /// default-fatal path; the faulting kernel frame is abandoned on the
 /// dead task's stack, which the reaper frees.
+/// Diagnostic snapshot of the current task's saved user frame —
+/// (rip, cs, rsp, ss), zeros when no task is current. The surgeon
+/// KILL_TASK log carries it so an iret #GP names the exact frame
+/// selectors it died on instead of only the error-code index.
+pub(crate) fn surgeon_ctx_dump() -> (u64, u64, u64, u64) {
+    let cur = unsafe { (*core::ptr::addr_of!(CUR_I))[cpu::cpu_slot()] };
+    if cur == usize::MAX {
+        return (0, 0, 0, 0);
+    }
+    let tasks = unsafe { &*core::ptr::addr_of!(TASKS) };
+    match tasks.get(cur).and_then(|s| s.as_ref()) {
+        Some(t) => (t.ctx.rip, t.ctx.cs, t.ctx.rsp, t.ctx.ss),
+        None => (0, 0, 0, 0),
+    }
+}
+
 pub(crate) fn surgeon_kill_task() -> ! {
     let cur = unsafe { (*core::ptr::addr_of!(CUR_I))[cpu::cpu_slot()] };
     {

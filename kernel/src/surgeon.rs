@@ -37,14 +37,19 @@ fn depth_slot() -> usize {
     }
 }
 
-/// Surgeon recursion guard: nonzero while the surgeon itself is decoding,
-/// classifying or logging. A fault inside that window means the crash
-/// data itself is hostile or the decoder hit a bug — halt rather than
-/// spiral. Cleared immediately before the diverging kill.
-static IN_SURGEON: AtomicUsize = AtomicUsize::new(0);
+/// Surgeon recursion guard, PER-CPU like IRQ_DEPTH above: nonzero
+/// while THIS cpu's surgeon is decoding, classifying or logging. A
+/// fault inside that window means the crash data itself is hostile
+/// or the decoder hit a bug — halt rather than spiral. Was a single
+/// global counter: with APs live, a surgeon window on one cpu made
+/// a concurrent fault on another cpu misclassify as Recursion and
+/// halt that cpu, stranding its pinned tasks forever (gate-caught:
+/// ldttest iret #GP killed on one cpu while spinA/spinB never exited
+/// on the halted one). Cleared immediately before the diverging kill.
+static IN_SURGEON: [AtomicUsize; 16] = [const { AtomicUsize::new(0) }; 16];
 
 pub fn in_surgeon() -> bool {
-    IN_SURGEON.load(Ordering::Relaxed) != 0
+    IN_SURGEON[depth_slot()].load(Ordering::Relaxed) != 0
 }
 
 pub fn irq_enter() {
@@ -407,14 +412,14 @@ pub fn fmt_bytes<'a>(buf: &'a mut [u8; 64], bytes: &[u8; 15], len: usize) -> &'a
 
 /// Enter the surgeon's critical section (recursion guard).
 pub fn enter() {
-    IN_SURGEON.fetch_add(1, Ordering::Relaxed);
+    IN_SURGEON[depth_slot()].fetch_add(1, Ordering::Relaxed);
 }
 
 /// Leave the surgeon's critical section — called immediately before the
 /// diverging task kill so a subsequent unrelated fault is not mistaken
 /// for recursion.
 pub fn leave() {
-    IN_SURGEON.store(0, Ordering::Relaxed);
+    IN_SURGEON[depth_slot()].fetch_sub(1, Ordering::Relaxed);
 }
 
 // ------------------------------------------------------------------

@@ -373,6 +373,8 @@ sched_iret:
     pop rdx
     pop rcx
     pop rax
+    or qword ptr [rsp + 8], 3  // force RPL=3 on CS (iret #GP guard)
+    or qword ptr [rsp + 32], 3 // force RPL=3 on SS
     iretq
 
     .globl user_terminate
