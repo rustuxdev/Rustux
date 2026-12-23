@@ -6246,9 +6246,11 @@ fn task_capable(t: &Task, target: u8) -> bool {
     }
 }
 
-/// The owning user-namespace slot of an nsfs kind/slot — what
-/// NS_GET_USERNS reports. For USER it is the slot itself (a user
-/// ns owns itself; NS_GET_PARENT is the way to its parent).
+/// The owning user-namespace slot of an nsfs kind/slot. For USER
+/// it is the slot itself — that is the listns user-filter meaning
+/// (a user ns belongs to itself); NS_GET_USERNS instead reports
+/// the parent (upstream userns_owner, run-693) and does not use
+/// this helper for the USER kind.
 fn ns_owner(k: u8, i: u8) -> u8 {
     match k {
         NSK_UTS => unsafe { (*core::ptr::addr_of!(UTSTABS))[i as usize].owner },
@@ -26397,11 +26399,34 @@ pub fn sys_ioctl(fd: u64, req: u64, arg: u64) -> u64 {
                 return ENOTTY_;
             };
             let (k, i) = (*k, *i);
+            // Upstream ns_get_owner: a USER ns is owned by its
+            // PARENT (userns_owner), every other kind by its
+            // owning userns; the owner fd is handed out only when
+            // the caller's userns is the owner or an ancestor of
+            // it, else EPERM. The init userns has no parent, so
+            // NS_GET_USERNS on it is EPERM from anywhere (run-693;
+            // this arm used to return the USER slot itself).
             let oi = if k == NSK_USER {
-                i
+                unsafe { (*core::ptr::addr_of!(USERTABS))[i as usize].parent }
             } else {
                 ns_owner(k, i)
             };
+            if oi == u8::MAX {
+                return (-1i64) as u64; // EPERM
+            }
+            let cns = cur_mut().map(|c| c.userni).unwrap_or(0);
+            let mut p = oi;
+            loop {
+                if p == cns {
+                    break;
+                }
+                let parent =
+                    unsafe { (*core::ptr::addr_of!(USERTABS))[p as usize].parent };
+                if parent == u8::MAX {
+                    return (-1i64) as u64; // EPERM
+                }
+                p = parent;
+            }
             nsfd_anon(NSK_USER, oi, false)
         }
         0xb702 => {

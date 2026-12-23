@@ -271,9 +271,15 @@ static int body_nsioctl(int *cf) {
     else {
         unsigned int nt = 0;
         if (ioctl(ufd, NS_GET_NSTYPE, &nt) != 0 || nt != CLONE_NEWUSER) f++;
+        // NS_GET_USERNS on a USER fd names the PARENT userns
+        // (userns_owner), and ns_get_owner only hands it out when
+        // the caller's userns is the owner or an ancestor of it.
+        // From inside the child the owner (init) is neither, so
+        // upstream answers EPERM — never a fd to ourselves.
+        errno = 0;
         int u2 = ioctl(ufd, NS_GET_USERNS);
-        if (u2 < 0) f++;
-        else close(u2);
+        if (u2 >= 0 || errno != EPERM) f++;
+        if (u2 >= 0) close(u2);
         int par = ioctl(ufd, NS_GET_PARENT);
         if (par < 0) f++;
         else {
@@ -281,6 +287,12 @@ static int body_nsioctl(int *cf) {
             // CLONE_NEWUSER and its owner is uid 0 (root creator).
             unsigned int pnt = 0;
             if (ioctl(par, NS_GET_NSTYPE, &pnt) != 0 || pnt != CLONE_NEWUSER) f++;
+            // The init userns has no parent: NS_GET_USERNS on it
+            // is EPERM upstream (owner is NULL), from anywhere.
+            errno = 0;
+            int pu = ioctl(par, NS_GET_USERNS);
+            if (pu >= 0 || errno != EPERM) f++;
+            if (pu >= 0) close(pu);
             close(par);
         }
         uint32_t owner = 0xffffffffu;
@@ -524,7 +536,46 @@ int main(void) {
                           && powner == 0);
                     close(par);
                 }
+                // From the parent, NS_GET_USERNS on the child's
+                // USER fd returns the owner — the init ns, not
+                // the child itself: the returned fd has no parent
+                // of its own (EINVAL), where the child's does.
+                int own = ioctl(ufd, NS_GET_USERNS);
+                check(own >= 0);
+                if (own >= 0) {
+                    errno = 0;
+                    int gp = ioctl(own, NS_GET_PARENT);
+                    check(gp < 0 && errno == EINVAL);
+                    if (gp >= 0) close(gp);
+                    close(own);
+                }
                 close(ufd);
+            }
+            // Our own (init) USER fd: NS_GET_USERNS is EPERM.
+            int self_u = open("/proc/self/ns/user", O_RDONLY);
+            check(self_u >= 0);
+            if (self_u >= 0) {
+                errno = 0;
+                int su = ioctl(self_u, NS_GET_USERNS);
+                check(su < 0 && errno == EPERM);
+                if (su >= 0) close(su);
+                close(self_u);
+            }
+            // A non-USER ns owned by init: NS_GET_USERNS from
+            // init returns init (no parent of its own).
+            int self_m = open("/proc/self/ns/mnt", O_RDONLY);
+            check(self_m >= 0);
+            if (self_m >= 0) {
+                int mo = ioctl(self_m, NS_GET_USERNS);
+                check(mo >= 0);
+                if (mo >= 0) {
+                    errno = 0;
+                    int mp = ioctl(mo, NS_GET_PARENT);
+                    check(mp < 0 && errno == EINVAL);
+                    if (mp >= 0) close(mp);
+                    close(mo);
+                }
+                close(self_m);
             }
             int cf = -1;
             check(release_child(&cx, &cf) == 0);
