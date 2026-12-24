@@ -1548,6 +1548,7 @@ const CAP_NET_RAW: u32 = 13;
 const CAP_SYS_CHROOT: u32 = 18;
 const CAP_SYS_PTRACE: u32 = 19;
 const CAP_SYS_PACCT: u32 = 20;
+const CAP_SETPCAP: u32 = 8;
 const CAP_SYS_ADMIN: u32 = 21;
 const CAP_SYS_BOOT: u32 = 22;
 const CAP_SYS_NICE: u32 = 23;
@@ -34401,6 +34402,10 @@ const SECBIT_KEEP_CAPS: u32 = 0x10;
 const SECBIT_KEEP_CAPS_LOCKED: u32 = 0x20;
 const SECBIT_NO_CAP_AMBIENT_RAISE: u32 = 0x40;
 const SECBIT_NO_CAP_AMBIENT_RAISE_LOCKED: u32 = 0x80;
+const SECBIT_EXEC_RESTRICT_FILE: u32 = 0x100;
+const SECBIT_EXEC_RESTRICT_FILE_LOCKED: u32 = 0x200;
+const SECBIT_EXEC_DENY_INTERACTIVE: u32 = 0x400;
+const SECBIT_EXEC_DENY_INTERACTIVE_LOCKED: u32 = 0x800;
 
 /// capable(cap): the privilege predicate — the bit in the caller's
 /// effective set. Gates migrate to this one family at a time (K2);
@@ -34517,13 +34522,15 @@ fn cap_exec_recalc(t: &mut Task) {
     caps_sync_bools(t);
 }
 
-/// PR_SET_SECUREBITS validation (recorded on host): values with
-/// bits above 0xFFF are EPERM, and a locked pair's value bit
-/// cannot change while its LOCKED bit is set (clearing the lock
-/// itself is EPERM too). Unrelated pairs stay settable while
-/// another pair is locked; unknown low bits (0x100..0x800) are
-/// stored verbatim.
-fn securebits_set(old: u32, new: u64) -> Result<u32, u64> {
+/// PR_SET_SECUREBITS validation (security/commoncap.c
+/// cap_task_prctl, recorded on host): values with bits above
+/// 0xFFF are EPERM, and a locked pair's value bit cannot change
+/// while its LOCKED bit is set (clearing the lock itself is
+/// EPERM too). Unrelated pairs stay settable while another pair
+/// is locked. Without CAP_SETPCAP in the caller's user ns only
+/// the unprivileged exec bits (and their locks) may change, and
+/// a no-change set is EPERM too (legacy denial upstream).
+fn securebits_set(old: u32, new: u64, privileged: bool) -> Result<u32, u64> {
     const EPERM_: u64 = (-1i64) as u64;
     // The mask check runs on the full prctl argument — truncating
     // to u32 first would swallow a high bit (e.g. bit 32) silently.
@@ -34536,8 +34543,21 @@ fn securebits_set(old: u32, new: u64) -> Result<u32, u64> {
         (SECBIT_NO_SETUID_FIXUP, SECBIT_NO_SETUID_FIXUP_LOCKED),
         (SECBIT_KEEP_CAPS, SECBIT_KEEP_CAPS_LOCKED),
         (SECBIT_NO_CAP_AMBIENT_RAISE, SECBIT_NO_CAP_AMBIENT_RAISE_LOCKED),
+        (SECBIT_EXEC_RESTRICT_FILE, SECBIT_EXEC_RESTRICT_FILE_LOCKED),
+        (SECBIT_EXEC_DENY_INTERACTIVE, SECBIT_EXEC_DENY_INTERACTIVE_LOCKED),
     ] {
         if old & l != 0 && new & (v | l) != old & (v | l) {
+            return Err(EPERM_);
+        }
+    }
+    if !privileged {
+        // SECURE_ALL_UNPRIVILEGED | its locks (commoncap.c).
+        const UNPRIV_AND_LOCKS: u32 = SECBIT_EXEC_RESTRICT_FILE
+            | SECBIT_EXEC_RESTRICT_FILE_LOCKED
+            | SECBIT_EXEC_DENY_INTERACTIVE
+            | SECBIT_EXEC_DENY_INTERACTIVE_LOCKED;
+        let changed = old ^ new;
+        if changed == 0 || changed & !UNPRIV_AND_LOCKS != 0 {
             return Err(EPERM_);
         }
     }
@@ -34874,8 +34894,14 @@ pub fn sys_prctl(op: u64, a2: u64, a3: u64) -> u64 {
             (t.cap_bounding >> a2) & 1
         }
         24 => {
-            // PR_CAPBSET_DROP — clears the bounding bit only; the
-            // live sets keep the bit (a later exec re-masks them).
+            // PR_CAPBSET_DROP — needs CAP_SETPCAP in the caller's
+            // user ns (cap_prctl_drop checks it before cap_valid,
+            // so an invalid cap without it is EPERM, not EINVAL).
+            // Clears the bounding bit only; the live sets keep the
+            // bit (a later exec re-masks them).
+            if !capable_task(t, CAP_SETPCAP) {
+                return EPERM;
+            }
             if a2 > CAP_LAST_CAP as u64 {
                 return EINVAL;
             }
@@ -34884,9 +34910,10 @@ pub fn sys_prctl(op: u64, a2: u64, a3: u64) -> u64 {
         }
         27 => t.securebits as u64, // PR_GET_SECUREBITS
         28 => {
-            // PR_SET_SECUREBITS — EPERM on bits above 0xFFF or on
-            // changing a locked pair (see securebits_set).
-            match securebits_set(t.securebits, a2) {
+            // PR_SET_SECUREBITS — EPERM on bits above 0xFFF, on
+            // changing a locked pair, or on a privileged change
+            // without CAP_SETPCAP (see securebits_set).
+            match securebits_set(t.securebits, a2, capable_task(t, CAP_SETPCAP)) {
                 Ok(v) => {
                     t.securebits = v;
                     0

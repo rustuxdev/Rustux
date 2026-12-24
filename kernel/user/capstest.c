@@ -34,6 +34,7 @@
 #define CAP_NET_ADMIN 12
 #define CAP_SYS_ADMIN 21
 #define CAP_SYS_TIME 25
+#define CAP_SETPCAP 8
 
 #define PR_GET_KEEPCAPS 7
 #define PR_SET_KEEPCAPS 8
@@ -256,6 +257,44 @@ static void child_securebits(void) {
                   SECBIT_KEEP_CAPS | SECBIT_KEEP_CAPS_LOCKED |
                   SECBIT_NO_SETUID_FIXUP) == 0,
           "set unrelated bit while locked ok");
+}
+
+// run-694: without CAP_SETPCAP, PR_CAPBSET_DROP is EPERM (even
+// for an invalid cap — cap_prctl_drop checks privilege before
+// cap_valid) and PR_SET_SECUREBITS only allows changing the
+// unprivileged exec bits/locks; a no-change set is EPERM too.
+// Recorded on host Linux before the fix.
+static void child_setpcap(void) {
+    uint32_t d[6] = {0};
+    get3(d);
+    d[0] &= ~(1u << CAP_SETPCAP);
+    d[1] &= ~(1u << CAP_SETPCAP);
+    check(set3(d) == 0, "drop CAP_SETPCAP eff+prm");
+    errno = 0;
+    check(syscall(SYS_prctl, PR_CAPBSET_DROP, CAP_SYS_ADMIN) == -1 &&
+          errno == EPERM, "bset drop w/o SETPCAP EPERM");
+    errno = 0;
+    check(syscall(SYS_prctl, PR_CAPBSET_DROP, 41) == -1 &&
+          errno == EPERM, "bset drop invalid w/o SETPCAP EPERM");
+    check(syscall(SYS_prctl, PR_CAPBSET_READ, CAP_SYS_ADMIN) == 1,
+          "bset read still ok w/o SETPCAP");
+    errno = 0;
+    check(syscall(SYS_prctl, PR_SET_SECUREBITS, SECBIT_KEEP_CAPS) == -1 &&
+          errno == EPERM, "securebits privileged w/o SETPCAP EPERM");
+    errno = 0;
+    check(syscall(SYS_prctl, PR_SET_SECUREBITS, 0) == -1 &&
+          errno == EPERM, "securebits no-change w/o SETPCAP EPERM");
+    check(syscall(SYS_prctl, PR_SET_SECUREBITS, 0x100) == 0,
+          "securebits exec-restrict unprivileged ok");
+    check(syscall(SYS_prctl, PR_GET_SECUREBITS) == 0x100,
+          "securebits == 0x100");
+    check(syscall(SYS_prctl, PR_SET_SECUREBITS, 0x300) == 0,
+          "securebits exec-restrict+lock ok");
+    errno = 0;
+    check(syscall(SYS_prctl, PR_SET_SECUREBITS, 0) == -1 &&
+          errno == EPERM, "securebits clear locked exec EPERM");
+    check(syscall(SYS_prctl, PR_SET_SECUREBITS, 0x700) == 0,
+          "securebits deny-interactive unprivileged ok");
 }
 
 static void child_keepcaps(void) {
@@ -526,6 +565,7 @@ int main(int argc, char **argv) {
     run_child("bset", child_bset);
     run_child("ambient", child_ambient);
     run_child("securebits", child_securebits);
+    run_child("setpcap", child_setpcap);
     run_child("keepcaps", child_keepcaps);
     run_child("setuid-drop", child_setuid_drop);
     run_child("setuid-partial", child_setuid_partial);
