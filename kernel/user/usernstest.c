@@ -280,21 +280,16 @@ static int body_nsioctl(int *cf) {
         int u2 = ioctl(ufd, NS_GET_USERNS);
         if (u2 >= 0 || errno != EPERM) f++;
         if (u2 >= 0) close(u2);
+        // NS_GET_PARENT on a USER fd is the same ns_get_owner
+        // upstream (userns_operations.get_parent = ns_get_owner),
+        // so from inside the child the parent (init) is EPERM
+        // too — the ancestry walk never reaches the child's own
+        // userns (run-702; host oracle pinned, this used to
+        // expect a parent fd here).
+        errno = 0;
         int par = ioctl(ufd, NS_GET_PARENT);
-        if (par < 0) f++;
-        else {
-            // The parent userns is the init ns: its NSTYPE is also
-            // CLONE_NEWUSER and its owner is uid 0 (root creator).
-            unsigned int pnt = 0;
-            if (ioctl(par, NS_GET_NSTYPE, &pnt) != 0 || pnt != CLONE_NEWUSER) f++;
-            // The init userns has no parent: NS_GET_USERNS on it
-            // is EPERM upstream (owner is NULL), from anywhere.
-            errno = 0;
-            int pu = ioctl(par, NS_GET_USERNS);
-            if (pu >= 0 || errno != EPERM) f++;
-            if (pu >= 0) close(pu);
-            close(par);
-        }
+        if (par >= 0 || errno != EPERM) f++;
+        if (par >= 0) close(par);
         uint32_t owner = 0xffffffffu;
         if (ioctl(ufd, NS_GET_OWNER_UID, &owner) != 0 || owner != 0) f++;
         close(ufd);
@@ -539,19 +534,21 @@ int main(void) {
                 // From the parent, NS_GET_USERNS on the child's
                 // USER fd returns the owner — the init ns, not
                 // the child itself: the returned fd has no parent
-                // of its own (EINVAL), where the child's does.
+                // of its own, and NS_GET_PARENT on init is EPERM
+                // upstream (owner is NULL), never EINVAL (run-702).
                 int own = ioctl(ufd, NS_GET_USERNS);
                 check(own >= 0);
                 if (own >= 0) {
                     errno = 0;
                     int gp = ioctl(own, NS_GET_PARENT);
-                    check(gp < 0 && errno == EINVAL);
+                    check(gp < 0 && errno == EPERM);
                     if (gp >= 0) close(gp);
                     close(own);
                 }
                 close(ufd);
             }
-            // Our own (init) USER fd: NS_GET_USERNS is EPERM.
+            // Our own (init) USER fd: NS_GET_USERNS and
+            // NS_GET_PARENT are both EPERM.
             int self_u = open("/proc/self/ns/user", O_RDONLY);
             check(self_u >= 0);
             if (self_u >= 0) {
@@ -559,19 +556,29 @@ int main(void) {
                 int su = ioctl(self_u, NS_GET_USERNS);
                 check(su < 0 && errno == EPERM);
                 if (su >= 0) close(su);
+                errno = 0;
+                int sp = ioctl(self_u, NS_GET_PARENT);
+                check(sp < 0 && errno == EPERM);
+                if (sp >= 0) close(sp);
                 close(self_u);
             }
-            // A non-USER ns owned by init: NS_GET_USERNS from
-            // init returns init (no parent of its own).
+            // A non-USER/PID ns has no get_parent upstream:
+            // NS_GET_PARENT on mnt is EINVAL, while NS_GET_USERNS
+            // from init returns init (no parent of its own, so
+            // NS_GET_PARENT on that fd is EPERM).
             int self_m = open("/proc/self/ns/mnt", O_RDONLY);
             check(self_m >= 0);
             if (self_m >= 0) {
+                errno = 0;
+                int mpar = ioctl(self_m, NS_GET_PARENT);
+                check(mpar < 0 && errno == EINVAL);
+                if (mpar >= 0) close(mpar);
                 int mo = ioctl(self_m, NS_GET_USERNS);
                 check(mo >= 0);
                 if (mo >= 0) {
                     errno = 0;
                     int mp = ioctl(mo, NS_GET_PARENT);
-                    check(mp < 0 && errno == EINVAL);
+                    check(mp < 0 && errno == EPERM);
                     if (mp >= 0) close(mp);
                     close(mo);
                 }

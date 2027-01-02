@@ -26458,8 +26458,8 @@ pub fn sys_ioctl(fd: u64, req: u64, arg: u64) -> u64 {
         // NS_GET_USERNS upstream; nstest.c asserted the wrong
         // number and is fixed with this): 0xb701 NS_GET_USERNS
         // (fd of the owning userns), 0xb702 NS_GET_PARENT (fd of
-        // the parent userns — USER fds only, init has none ->
-        // EINVAL), 0xb703 NS_GET_NSTYPE (the CLONE_NEW* flag),
+        // the parent ns — USER and PID fds only, ancestry-gated,
+        // run-702), 0xb703 NS_GET_NSTYPE (the CLONE_NEW* flag),
         // 0xb704 NS_GET_OWNER_UID (the creator's uid, translated
         // into the caller's ns — USER fds only, else EINVAL).
         // All gated on NsFd like Linux's file-ops check (ENOTTY
@@ -26505,14 +26505,54 @@ pub fn sys_ioctl(fd: u64, req: u64, arg: u64) -> u64 {
                 return ENOTTY_;
             };
             let (k, i) = (*k, *i);
-            if k != NSK_USER {
-                return EINVAL;
+            // Upstream get_parent exists only for USER and PID
+            // (every other kind has no ops->get_parent -> EINVAL).
+            // For USER it IS ns_get_owner (userns_operations
+            // .get_parent = ns_get_owner): the parent fd is handed
+            // out only when the caller's userns is the parent or
+            // an ancestor of it, else EPERM — from inside the
+            // child its own parent is EPERM, and the init userns
+            // (no parent) is EPERM from anywhere, never EINVAL
+            // (run-702; this arm used to return the parent
+            // unconditionally and EINVAL on init). For PID,
+            // pidns_get_parent applies the same walk against the
+            // caller's active pid ns; Rustux pid namespaces are
+            // flat (nesting EINVALs), so a non-root ns's parent
+            // is always the root ns and only a root member passes.
+            match k {
+                NSK_USER => {
+                    let parent =
+                        unsafe { (*core::ptr::addr_of!(USERTABS))[i as usize].parent };
+                    if parent == u8::MAX {
+                        return (-1i64) as u64; // EPERM
+                    }
+                    let cns = cur_mut().map(|c| c.userni).unwrap_or(0);
+                    let mut p = parent;
+                    loop {
+                        if p == cns {
+                            break;
+                        }
+                        let gp =
+                            unsafe { (*core::ptr::addr_of!(USERTABS))[p as usize].parent };
+                        if gp == u8::MAX {
+                            return (-1i64) as u64; // EPERM
+                        }
+                        p = gp;
+                    }
+                    nsfd_anon(NSK_USER, parent, false)
+                }
+                NSK_PID => {
+                    if i == 0 {
+                        return (-1i64) as u64; // EPERM: root has no parent
+                    }
+                    let cpns = cur_mut().map(|c| c.pidni).unwrap_or(0);
+                    if cpns != 0 {
+                        return (-1i64) as u64; // EPERM
+                    }
+                    nsfd_anon(NSK_PID, 0, false)
+                }
+                _ => EINVAL,
             }
-            let parent = unsafe { (*core::ptr::addr_of!(USERTABS))[i as usize].parent };
-            if parent == u8::MAX {
-                return EINVAL;
-            }
-            nsfd_anon(NSK_USER, parent, false)
         }
         0xb703 => {
             let FdKind::NsFd { k, .. } = &o.kind else {
